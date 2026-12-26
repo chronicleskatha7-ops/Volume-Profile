@@ -1,0 +1,227 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 4.1: Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ---- Global Reusable Primitives ----
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_-]+$');
+    }
+
+    function isIsoDate(val) {
+      return val is string && val.size() == 10 && val.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$');
+    }
+
+    function isOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function parentUserExists(userId) {
+      return exists(/databases/$(database)/documents/users/$(userId));
+    }
+
+    // ---- Entity Validation Blueprints (Anti-Update-Gap) ----
+    function isValidUserAccount(data, userId) {
+      return data.keys().hasAll(['ownerId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'displayName', 'createdAt', 'updatedAt'])
+        && data.ownerId is string
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userId
+        && data.ownerId.size() <= 128
+        && (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 120))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidRadarMeta(data, userId, metaId) {
+      return metaId == 'index'
+        && data.keys().hasAll(['ownerId', 'configKey', 'entryCount', 'latestIstDay', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'configKey', 'entryCount', 'latestIstDay', 'createdAt', 'updatedAt'])
+        && data.ownerId is string
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userId
+        && data.ownerId.size() <= 128
+        && data.configKey is string
+        && data.configKey.size() >= 1
+        && data.configKey.size() <= 160
+        && data.entryCount is number
+        && data.entryCount >= 0
+        && data.entryCount <= 500
+        && isIsoDate(data.latestIstDay)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidNpocList(listData) {
+      return listData is list
+        && listData.size() <= 60
+        && (listData.size() == 0 || (listData[0] is map && listData[0].keys().hasOnly(['id', 'originDate', 'poc', 'sessionsAge', 'gapCount'])));
+    }
+
+    function isValidConfluenceList(listData) {
+      return listData is list
+        && listData.size() <= 60
+        && (listData.size() == 0 || (listData[0] is map && listData[0].keys().hasOnly(['id', 'low', 'high', 'center', 'widthPct', 'memberCount', 'labels'])));
+    }
+
+    function isValidRadarEntry(data, userId, token) {
+      return data.keys().hasAll([
+          'ownerId', 'token', 'exch_seg', 'symbol', 'name', 'expiry',
+          'tickSize', 'lotsize', 'configKey', 'indexedForDay', 'latestSessionDate',
+          'latestClose', 'latestHigh', 'latestLow', 'priorSessionsCount',
+          'previousDayDate', 'previousDayVah', 'previousDayPoc', 'previousDayVal',
+          'activeNakedPocs', 'confluenceZones', 'savedAtIso', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'token', 'exch_seg', 'symbol', 'name', 'expiry',
+          'tickSize', 'lotsize', 'configKey', 'indexedForDay', 'latestSessionDate',
+          'latestClose', 'latestHigh', 'latestLow', 'priorSessionsCount',
+          'previousDayDate', 'previousDayVah', 'previousDayPoc', 'previousDayVal',
+          'activeNakedPocs', 'confluenceZones', 'savedAtIso', 'updatedAt'
+        ])
+        && data.ownerId is string
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userId
+        && data.ownerId.size() <= 128
+        && isValidId(data.token)
+        && data.token == token
+        && data.token.size() <= 32
+        && data.exch_seg is string
+        && data.exch_seg.size() >= 1
+        && data.exch_seg.size() <= 8
+        && data.exch_seg.matches('^[A-Z]+$')
+        && data.symbol is string
+        && data.symbol.size() >= 1
+        && data.symbol.size() <= 40
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 32
+        && data.expiry is string
+        && data.expiry.size() <= 16
+        && data.tickSize is number
+        && data.tickSize > 0
+        && data.lotsize is number
+        && data.lotsize >= 1
+        && data.configKey is string
+        && data.configKey.size() >= 1
+        && data.configKey.size() <= 160
+        && isIsoDate(data.indexedForDay)
+        && isIsoDate(data.latestSessionDate)
+        && data.latestClose is number
+        && data.latestClose > 0
+        && data.latestHigh is number
+        && data.latestHigh >= 0
+        && data.latestLow is number
+        && data.latestLow >= 0
+        && data.priorSessionsCount is number
+        && data.priorSessionsCount >= 0
+        && data.priorSessionsCount <= 200
+        && (data.previousDayDate == null || isIsoDate(data.previousDayDate))
+        && (data.previousDayVah == null || data.previousDayVah is number)
+        && (data.previousDayPoc == null || data.previousDayPoc is number)
+        && (data.previousDayVal == null || data.previousDayVal is number)
+        && isValidNpocList(data.activeNakedPocs)
+        && isValidConfluenceList(data.confluenceZones)
+        && data.savedAtIso is string
+        && data.savedAtIso.size() >= 10
+        && data.savedAtIso.size() <= 40
+        && data.updatedAt is timestamp;
+    }
+
+    // ---- Startup Connection Test Probe (read-only non-existent doc) ----
+    match /test/connection {
+      allow get: if true;
+      allow list, write: if false;
+    }
+
+    // ---- Private User Account (Master Gate Parent) ----
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isOwner(userId)
+        && isValidId(userId)
+        && isValidUserAccount(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isOwner(userId)
+        && isValidId(userId)
+        && isValidUserAccount(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt']);
+      allow delete: if false;
+
+      // ---- Radar Index Summary Metadata ----
+      match /radar_meta/{metaId} {
+        allow get: if isValidId(userId) && isValidId(metaId) && isOwner(userId);
+        allow list: if false;
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(metaId)
+          && isValidRadarMeta(incoming(), userId, metaId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId);
+        allow update: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(metaId)
+          && isValidRadarMeta(incoming(), userId, metaId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['configKey', 'entryCount', 'latestIstDay', 'updatedAt'])
+          && parentUserExists(userId);
+        allow delete: if isValidId(userId) && isValidId(metaId) && isOwner(userId);
+      }
+
+      // ---- Compact Per-Contract Radar Index Entries ----
+      match /radar_entries/{token} {
+        allow get: if isValidId(userId) && isValidId(token) && isOwner(userId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(token)
+          && isValidRadarEntry(incoming(), userId, token)
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId);
+        allow update: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(token)
+          && isValidRadarEntry(incoming(), userId, token)
+          && incoming().ownerId == existing().ownerId
+          && incoming().token == existing().token
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'exch_seg', 'symbol', 'name', 'expiry', 'tickSize', 'lotsize',
+            'configKey', 'indexedForDay', 'latestSessionDate', 'latestClose',
+            'latestHigh', 'latestLow', 'priorSessionsCount', 'previousDayDate',
+            'previousDayVah', 'previousDayPoc', 'previousDayVal',
+            'activeNakedPocs', 'confluenceZones', 'savedAtIso', 'updatedAt'
+          ])
+          && parentUserExists(userId);
+        allow delete: if isValidId(userId) && isValidId(token) && isOwner(userId);
+      }
+    }
+  }
+}

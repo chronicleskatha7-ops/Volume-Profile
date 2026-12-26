@@ -1,0 +1,6 @@
+{
+  "name": "ProfileCheck — Angel One Volume Profile Verifier",
+  "description": "Verify TradingView-matched Volume Profile levels (POC, VAH, VAL) directly against live Angel One SmartAPI market data and Scrip Master metadata.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

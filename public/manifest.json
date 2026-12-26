@@ -1,0 +1,10 @@
+{
+  "name": "ProfileCheck — Angel One Volume Profile Verifier",
+  "short_name": "ProfileCheck",
+  "description": "Verify TradingView-matched Volume Profile levels directly against Angel One SmartAPI market data.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f8fafc",
+  "theme_color": "#0f172a",
+  "orientation": "any"
+}

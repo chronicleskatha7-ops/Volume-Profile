@@ -1,0 +1,202 @@
+{
+  "entities": {
+    "UserAccount": {
+      "title": "UserAccount",
+      "description": "Private owner record acting as the parent Master Gate for synced Radar state.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID matching the document ID.",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Optional user display name from Google Sign-In.",
+          "maxLength": 120
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set once on creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp updated on profile sync."
+        }
+      },
+      "required": ["ownerId", "createdAt", "updatedAt"]
+    },
+    "RadarMeta": {
+      "title": "RadarMeta",
+      "description": "Compact summary metadata for the user's persisted Futures Proximity Radar index.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "configKey": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "entryCount": {
+          "type": "number",
+          "description": "Total number of indexed FUTSTK contracts saved in cloud."
+        },
+        "latestIstDay": {
+          "type": "string",
+          "maxLength": 10,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "configKey", "entryCount", "latestIstDay", "createdAt", "updatedAt"]
+    },
+    "RadarEntry": {
+      "title": "RadarEntry",
+      "description": "Compact Volume Profile, Prior Day levels, and active 30-session Naked POC snapshot for one active NSE FUTSTK contract.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "token": {
+          "type": "string",
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "exch_seg": {
+          "type": "string",
+          "maxLength": 8,
+          "pattern": "^[A-Z]+$"
+        },
+        "symbol": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "expiry": {
+          "type": "string",
+          "maxLength": 16
+        },
+        "tickSize": {
+          "type": "number"
+        },
+        "lotsize": {
+          "type": "number"
+        },
+        "configKey": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "indexedForDay": {
+          "type": "string",
+          "maxLength": 10,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "latestSessionDate": {
+          "type": "string",
+          "maxLength": 10,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "latestClose": {
+          "type": "number"
+        },
+        "latestHigh": {
+          "type": "number"
+        },
+        "latestLow": {
+          "type": "number"
+        },
+        "priorSessionsCount": {
+          "type": "number"
+        },
+        "previousDayDate": {
+          "type": "string",
+          "maxLength": 10,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "previousDayVah": {
+          "type": "number"
+        },
+        "previousDayPoc": {
+          "type": "number"
+        },
+        "previousDayVal": {
+          "type": "number"
+        },
+        "activeNakedPocs": {
+          "type": "array",
+          "description": "Bounded list (max 60) of active Naked POC level objects."
+        },
+        "confluenceZones": {
+          "type": "array",
+          "description": "Bounded list (max 60) of confluence zone objects."
+        },
+        "savedAtIso": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "token",
+        "exch_seg",
+        "symbol",
+        "name",
+        "expiry",
+        "tickSize",
+        "lotsize",
+        "configKey",
+        "indexedForDay",
+        "latestSessionDate",
+        "latestClose",
+        "latestHigh",
+        "latestLow",
+        "priorSessionsCount",
+        "previousDayDate",
+        "previousDayVah",
+        "previousDayPoc",
+        "previousDayVal",
+        "activeNakedPocs",
+        "confluenceZones",
+        "savedAtIso",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserAccount" },
+      "description": "Private account parent document for each authenticated user."
+    },
+    "/users/{userId}/radar_meta/{metaId}": {
+      "schema": { "$ref": "#/entities/RadarMeta" },
+      "description": "Summary metadata document ('index') tracking the persisted Radar universe count and config key."
+    },
+    "/users/{userId}/radar_entries/{token}": {
+      "schema": { "$ref": "#/entities/RadarEntry" },
+      "description": "Compact per-contract Radar index entry storing PD levels, active 30-session Naked POCs, and confluence zones."
+    }
+  }
+}
