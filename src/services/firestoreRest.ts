@@ -171,6 +171,28 @@ export async function probeFirestoreRest(timeoutMs = 2_500): Promise<boolean> {
   return relayOk;
 }
 
+async function runRelayWithRetry<T>(
+  relayCall: () => Promise<T>,
+  directFallback?: () => Promise<T>,
+): Promise<T> {
+  try {
+    return await relayCall();
+  } catch (err) {
+    if (!isFetchTimeoutOrNetworkError(err)) throw err;
+    if (directFallback) {
+      try {
+        const res = await directFallback();
+        useServerRelay = false;
+        return res;
+      } catch {
+        // Direct REST also blocked/failed; retry the relay once after a short delay
+      }
+    }
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    return await relayCall();
+  }
+}
+
 export async function restGetDoc(
   user: User,
   relativePath: string,
@@ -178,12 +200,29 @@ export async function restGetDoc(
   const cleanPath = relativePath.replace(/^\/+/, '');
   const headers = await authHeaders(user);
 
+  const callDirect = async (timeoutMs = 5_000): Promise<{ exists: boolean; data: Record<string, unknown> | null }> => {
+    const res = await fetch(`${REST_BASE}/${cleanPath}`, {
+      method: 'GET',
+      headers,
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (res.status === 404) {
+      return { exists: false, data: null };
+    }
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      throw new Error(`Firestore REST GET ${res.status}: ${errText.slice(0, 200)}`);
+    }
+    const json = (await res.json()) as { fields?: Record<string, FirestoreValue> };
+    return { exists: true, data: decodeDocFields(json.fields) };
+  };
+
   const callRelay = async (): Promise<{ exists: boolean; data: Record<string, unknown> | null }> => {
     const res = await fetch('/api/cloud/firestore/get', {
       method: 'POST',
       headers,
       body: JSON.stringify({ path: cleanPath }),
-      signal: AbortSignal.timeout(15_000),
+      signal: AbortSignal.timeout(20_000),
     });
     if (res.status === 404) {
       return { exists: false, data: null };
@@ -197,28 +236,15 @@ export async function restGetDoc(
   };
 
   if (useServerRelay) {
-    return await callRelay();
+    return await runRelayWithRetry(callRelay, () => callDirect(5_000));
   }
 
   try {
-    const res = await fetch(`${REST_BASE}/${cleanPath}`, {
-      method: 'GET',
-      headers,
-      signal: AbortSignal.timeout(4_000),
-    });
-    if (res.status === 404) {
-      return { exists: false, data: null };
-    }
-    if (!res.ok) {
-      const errText = await res.text().catch(() => '');
-      throw new Error(`Firestore REST GET ${res.status}: ${errText.slice(0, 200)}`);
-    }
-    const json = (await res.json()) as { fields?: Record<string, FirestoreValue> };
-    return { exists: true, data: decodeDocFields(json.fields) };
+    return await callDirect(4_000);
   } catch (err) {
     if (!isFetchTimeoutOrNetworkError(err)) throw err;
     useServerRelay = true;
-    return await callRelay();
+    return await runRelayWithRetry(callRelay);
   }
 }
 
@@ -241,26 +267,7 @@ export async function restQueryOwnerCollection(
     return docs;
   };
 
-  const callRelay = async (): Promise<Array<Record<string, unknown>>> => {
-    const res = await fetch('/api/cloud/firestore/query', {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ uid: user.uid, collectionId, limit: limitCount }),
-      signal: AbortSignal.timeout(20_000),
-    });
-    if (!res.ok) {
-      const errText = await res.text().catch(() => '');
-      throw new Error(`Firestore relay query ${res.status}: ${errText.slice(0, 200)}`);
-    }
-    const rows = (await res.json()) as Array<{ document?: { fields?: Record<string, FirestoreValue> } }>;
-    return parseRows(rows);
-  };
-
-  if (useServerRelay) {
-    return await callRelay();
-  }
-
-  try {
+  const callDirect = async (timeoutMs = 5_000): Promise<Array<Record<string, unknown>>> => {
     const res = await fetch(`${REST_BASE}/${cleanParent}:runQuery`, {
       method: 'POST',
       headers,
@@ -277,7 +284,7 @@ export async function restQueryOwnerCollection(
           limit: limitCount,
         },
       }),
-      signal: AbortSignal.timeout(4_500),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     if (!res.ok) {
       const errText = await res.text().catch(() => '');
@@ -285,10 +292,33 @@ export async function restQueryOwnerCollection(
     }
     const rows = (await res.json()) as Array<{ document?: { fields?: Record<string, FirestoreValue> } }>;
     return parseRows(rows);
+  };
+
+  const callRelay = async (): Promise<Array<Record<string, unknown>>> => {
+    const res = await fetch('/api/cloud/firestore/query', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ uid: user.uid, collectionId, limit: limitCount }),
+      signal: AbortSignal.timeout(25_000),
+    });
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      throw new Error(`Firestore relay query ${res.status}: ${errText.slice(0, 200)}`);
+    }
+    const rows = (await res.json()) as Array<{ document?: { fields?: Record<string, FirestoreValue> } }>;
+    return parseRows(rows);
+  };
+
+  if (useServerRelay) {
+    return await runRelayWithRetry(callRelay, () => callDirect(6_000));
+  }
+
+  try {
+    return await callDirect(4_500);
   } catch (err) {
     if (!isFetchTimeoutOrNetworkError(err)) throw err;
     useServerRelay = true;
-    return await callRelay();
+    return await runRelayWithRetry(callRelay);
   }
 }
 
@@ -326,12 +356,25 @@ export async function restCommitWrites(user: User, writes: RestCommitWrite[]): P
     return writeObj;
   });
 
+  const callDirect = async (timeoutMs = 6_000): Promise<void> => {
+    const res = await fetch(`${REST_BASE}:commit`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ writes: bodyWrites }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      throw new Error(`Firestore REST commit ${res.status}: ${errText.slice(0, 200)}`);
+    }
+  };
+
   const callRelay = async (): Promise<void> => {
     const res = await fetch('/api/cloud/firestore/commit', {
       method: 'POST',
       headers,
       body: JSON.stringify({ writes: bodyWrites }),
-      signal: AbortSignal.timeout(25_000),
+      signal: AbortSignal.timeout(30_000),
     });
     if (!res.ok) {
       const errText = await res.text().catch(() => '');
@@ -340,24 +383,15 @@ export async function restCommitWrites(user: User, writes: RestCommitWrite[]): P
   };
 
   if (useServerRelay) {
-    await callRelay();
+    await runRelayWithRetry(callRelay, () => callDirect(6_000));
     return;
   }
 
   try {
-    const res = await fetch(`${REST_BASE}:commit`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ writes: bodyWrites }),
-      signal: AbortSignal.timeout(5_000),
-    });
-    if (!res.ok) {
-      const errText = await res.text().catch(() => '');
-      throw new Error(`Firestore REST commit ${res.status}: ${errText.slice(0, 200)}`);
-    }
+    await callDirect(5_000);
   } catch (err) {
     if (!isFetchTimeoutOrNetworkError(err)) throw err;
     useServerRelay = true;
-    await callRelay();
+    await runRelayWithRetry(callRelay);
   }
 }

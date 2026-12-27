@@ -16,6 +16,7 @@ export interface AngelCredentialStatus {
 
 export interface HealthResponse {
   angel: AngelCredentialStatus;
+  telegram?: TelegramStatus;
   scripMaster: ScripMasterStatus;
   cacheContracts?: number;
   serverTimeIst: string;
@@ -489,3 +490,267 @@ export interface ChartHistoryResponse {
   updatedAtIso: string;
 }
 
+export type PlaybookKeyKind = 'CVAH' | 'CPOC' | 'CVAL' | 'HVN' | 'LVN' | 'CONF';
+export type PlaybookBucket = 'TOUCHING' | 'PREPARING' | 'WATCH' | 'AWAY';
+export type PlaybookActionCode =
+  | 'WATCH_LONG'
+  | 'WATCH_SHORT'
+  | 'TAKE_PROFIT'
+  | 'DECISION_ZONE'
+  | 'WAIT';
+export type PlaybookApproach = 'FROM_ABOVE' | 'FROM_BELOW' | 'AT_LEVEL';
+
+export interface PlaybookLiveLevel {
+  id: string;
+  kind: PlaybookKeyKind;
+  label: string;
+  role: string;
+  price: number;
+  zoneLow: number;
+  zoneHigh: number;
+  isComposite: boolean;
+  confluenceLabels?: string[];
+  latestSessionTouches: number;
+  lastTouchTimeIst: string | null;
+  histSamples: number;
+  histRejectPct: number | null;
+  histBreakPct: number | null;
+  histAvgNet30Pct: number | null;
+  distanceRs: number;
+  distancePct: number;
+  absDistancePct: number;
+  side: 'ABOVE' | 'BELOW' | 'AT';
+}
+
+export interface PlaybookPlan {
+  actionCode: PlaybookActionCode;
+  actionLabel: string;
+  headline: string;
+  approach: PlaybookApproach;
+  boxZone: 'BELOW_VALUE' | 'AT_FLOOR' | 'LOWER_VALUE' | 'AT_MAGNET' | 'UPPER_VALUE' | 'AT_CEILING' | 'ABOVE_VALUE';
+  boxZoneLabel: string;
+  triggerPrice: number;
+  invalidationPrice: number;
+  target1Price: number | null;
+  target1Label: string | null;
+  target2Price: number | null;
+  target2Label: string | null;
+  rewardPct: number | null;
+  riskPct: number | null;
+  rrRatio: number | null;
+  waitFor: string[];
+  skipIf: string;
+}
+
+export interface PlaybookRow {
+  exch_seg: string;
+  token: string;
+  symbol: string;
+  name: string;
+  expiry: string;
+  sessionsCount: number;
+  latestSessionDate: string;
+  refPrice: number;
+  isLiveTick: boolean;
+  lastTickIst: string | null;
+  moveFromPrevClosePct: number;
+  bucket: PlaybookBucket;
+  positionInBoxPct: number;
+  cVal: number;
+  cPoc: number;
+  cVah: number;
+  profileLow: number;
+  profileHigh: number;
+  latest5mRvol: number | null;
+  latest5mDelta: number | null;
+  activeLevel: PlaybookLiveLevel;
+  levels: PlaybookLiveLevel[];
+  plan: PlaybookPlan;
+}
+
+export interface PlaybookBoardResponse {
+  state: 'idle' | 'scanning' | 'ready' | 'error';
+  scannedCount: number;
+  totalFiles: number;
+  currentSymbol: string | null;
+  error: string | null;
+  cacheUpdatedAtIso: string | null;
+  counts: {
+    touching: number;
+    preparing: number;
+    watch: number;
+    away: number;
+    floorCeiling: number;
+    atMagnet: number;
+    longSetups: number;
+    shortSetups: number;
+  };
+  items: PlaybookRow[];
+}
+
+export type PaperOptionType = 'CE' | 'PE';
+export type PaperPricingSource = 'ANGEL1_DEPTH' | 'ANGEL1_LTP' | 'ANGEL1_CLOSE';
+export type PaperExitReason =
+  | 'TARGET_2'
+  | 'TARGET_1'
+  | 'TARGET_1_SL'
+  | 'UNDERLYING_SL'
+  | 'EOD_SQUAREOFF'
+  | 'MANUAL';
+
+export interface PaperPosition {
+  id: string;
+  token: string;
+  optionToken: string;
+  exch_seg: string;
+  symbol: string;
+  name: string;
+  optionSymbol: string;
+  optionType: PaperOptionType;
+  strike: number;
+  expiry: string;
+  lotSize: number;
+  qty: number;
+  levelLabel: string;
+  levelKind: string;
+  levelPrice: number;
+  playbookRR: number | null;
+  openedAtIso: string;
+  openedAtIst: string;
+  openedIstDay: string;
+  entryUnderlying: number;
+  currentUnderlying: number;
+  initialUnderlyingSl: number;
+  underlyingSl: number;
+  target1Price: number;
+  target1Label: string | null;
+  target2Price: number | null;
+  target2Label: string | null;
+  t1Hit: boolean;
+  t1HitAtIst: string | null;
+  t1OptionPrice: number | null;
+  slMovedToT1: boolean;
+  entryOptionPrice: number;
+  currentOptionPrice: number;
+  bestBid: number;
+  bestAsk: number;
+  spreadPct: number | null;
+  optionVolume: number;
+  openInterest: number;
+  impliedVolatility: number | null;
+  delta: number | null;
+  thetaPerDay: number | null;
+  buyCostRs: number;
+  entryChargesRs: number;
+  unrealizedGrossRs: number;
+  unrealizedNetRs: number;
+  unrealizedPct: number;
+  pricingSource: PaperPricingSource;
+}
+
+export interface PaperClosedTrade {
+  id: string;
+  token: string;
+  optionToken: string;
+  exch_seg: string;
+  name: string;
+  optionSymbol: string;
+  optionType: PaperOptionType;
+  strike: number;
+  expiry: string;
+  qty: number;
+  levelLabel: string;
+  levelKind: string;
+  playbookRR: number | null;
+  openedAtIst: string;
+  closedAtIst: string;
+  openedIstDay: string;
+  closedIstDay: string;
+  holdMinutes: number;
+  entryUnderlying: number;
+  exitUnderlying: number;
+  underlyingMovePct: number;
+  initialUnderlyingSl: number;
+  underlyingSl: number;
+  target1Price: number;
+  target2Price: number | null;
+  t1Hit: boolean;
+  t1HitAtIst: string | null;
+  t1OptionPrice: number | null;
+  slMovedToT1: boolean;
+  entryOptionPrice: number;
+  exitOptionPrice: number;
+  grossPnlRs: number;
+  chargesRs: number;
+  netPnlRs: number;
+  netPnlPct: number;
+  exitReason: PaperExitReason;
+  exitReasonLabel: string;
+  pricingSource: PaperPricingSource;
+}
+
+export interface PaperLevelSummary {
+  levelKind: string;
+  trades: number;
+  t1Hits: number;
+  t2Hits: number;
+  t1TrailExits: number;
+  slHits: number;
+  eodExits: number;
+  t1HitRatePct: number;
+  winRatePct: number;
+  avgNetPct: number;
+  totalNetRs: number;
+}
+
+export interface PaperLogEntry {
+  id: string;
+  timeIst: string;
+  istDay: string;
+  kind: 'ENTRY' | 'T1' | 'EXIT' | 'SKIP' | 'SYSTEM';
+  symbol?: string;
+  message: string;
+}
+
+export interface PaperStats {
+  openCount: number;
+  closedCount: number;
+  t1HitsTotal: number;
+  t2HitsTotal: number;
+  t1TrailCount: number;
+  slHitsTotal: number;
+  eodCount: number;
+  wins: number;
+  losses: number;
+  t1HitRatePct: number;
+  winRatePct: number;
+  totalGrossRs: number;
+  totalChargesRs: number;
+  totalNetRs: number;
+  avgNetPct: number;
+  profitFactor: number | null;
+}
+
+export interface TelegramStatus {
+  configured: boolean;
+  missingKeys: string[];
+  lastSentAtIso: string | null;
+  lastError: string | null;
+}
+
+export interface PaperStateResponse {
+  istDay: string;
+  istTime: string;
+  marketOpen: boolean;
+  optionsCatalogCount: number;
+  angelQuoteStatus: 'OK' | 'UNAVAILABLE' | 'IDLE';
+  lastQuoteError: string | null;
+  lastEvalIst: string | null;
+  eventsProcessed: number;
+  telegram: TelegramStatus;
+  stats: PaperStats;
+  levelBreakdown: PaperLevelSummary[];
+  positions: PaperPosition[];
+  trades: PaperClosedTrade[];
+  logs: PaperLogEntry[];
+}

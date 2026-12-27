@@ -14,13 +14,10 @@ import {
 } from 'lightweight-charts';
 import { Loader2, Maximize2, RefreshCw } from 'lucide-react';
 import { InstrumentSearch } from './InstrumentSearch.tsx';
-import { SignalScorecardPanel } from './SignalScorecardPanel.tsx';
 import {
-  DEFAULT_ABSORPTION_CONFIG,
-  detectAbsorptionExhaustion,
-  type AbsorptionConfig,
-  type AbsorptionSignal,
-} from '../lib/absorptionEngine.ts';
+  buildUnifiedConfluenceZones,
+  computeCompositeProfile,
+} from '../lib/compositeProfile.ts';
 import {
   computeMultiSessionCvd,
   formatCvdValue,
@@ -85,15 +82,13 @@ export function TradingChartTab({
   const [cvdPolarity, setCvdPolarity] = useState<CvdPolarityMode>('close_prev');
 
   const [showVp, setShowVp] = useState(true);
+  const [showCompositeVp, setShowCompositeVp] = useState(true);
+  const [showCompositeNodes, setShowCompositeNodes] = useState(true);
   const [showSessionLevels, setShowSessionLevels] = useState(true);
   const [showActiveNpocs, setShowActiveNpocs] = useState(true);
   const [showMitigatedNpocs, setShowMitigatedNpocs] = useState(false);
   const [showConfluence, setShowConfluence] = useState(true);
   const [showCvd, setShowCvd] = useState(true);
-  const [showSignals, setShowSignals] = useState(true);
-  const [showScorecard, setShowScorecard] = useState(true);
-  const [absConfig, setAbsConfig] = useState<AbsorptionConfig>(DEFAULT_ABSORPTION_CONFIG);
-  const [selectedSignalId, setSelectedSignalId] = useState<string | null>(null);
   const [showPicker, setShowPicker] = useState(false);
 
   const [hoveredBar, setHoveredBar] = useState<MultiSessionCvdBar | null>(null);
@@ -279,50 +274,51 @@ export function TradingChartTab({
     });
   }, [mergedHistory, timeframe, cvdUnit, cvdPolarity]);
 
-  const absResult = useMemo(() => {
-    if (!mergedHistory || mergedHistory.summaryOnly || cvdData.bars.length === 0) {
-      return detectAbsorptionExhaustion({
-        sessions: [],
-        cvdBars: [],
-        timeframe,
-        tickSize: 0.05,
-        config: absConfig,
-      });
-    }
-    return detectAbsorptionExhaustion({
+  const compositeProfile = useMemo(() => {
+    if (!mergedHistory || mergedHistory.summaryOnly) return null;
+    return computeCompositeProfile({
       sessions: mergedHistory.sessions,
-      cvdBars: cvdData.bars,
-      timeframe,
       tickSize: mergedHistory.instrument.tickSize,
-      config: absConfig,
     });
-  }, [mergedHistory, cvdData.bars, timeframe, absConfig]);
+  }, [mergedHistory]);
+
+  const unifiedConfluenceZones = useMemo(() => {
+    if (!mergedHistory) return [];
+    return buildUnifiedConfluenceZones({
+      nakedPocs: mergedHistory.nakedPocs,
+      previousDayDate: mergedHistory.previousDayDate,
+      previousDayVah: mergedHistory.previousDayVah,
+      previousDayVal: mergedHistory.previousDayVal,
+      compositeProfile,
+      tolerancePct: 0.15,
+    });
+  }, [mergedHistory, compositeProfile]);
 
   const overlayStateRef = useRef({
     mergedHistory,
     cvdData,
-    absResult,
-    absConfig,
+    compositeProfile,
+    unifiedConfluenceZones,
     showVp,
+    showCompositeVp,
+    showCompositeNodes,
     showSessionLevels,
     showActiveNpocs,
     showMitigatedNpocs,
     showConfluence,
-    showSignals,
-    selectedSignalId,
   });
   overlayStateRef.current = {
     mergedHistory,
     cvdData,
-    absResult,
-    absConfig,
+    compositeProfile,
+    unifiedConfluenceZones,
     showVp,
+    showCompositeVp,
+    showCompositeNodes,
     showSessionLevels,
     showActiveNpocs,
     showMitigatedNpocs,
     showConfluence,
-    showSignals,
-    selectedSignalId,
   };
 
   const drawOverlay = useCallback(() => {
@@ -335,15 +331,15 @@ export function TradingChartTab({
     const {
       mergedHistory: mh,
       cvdData: cd,
-      absResult: ar,
-      absConfig: ac,
+      compositeProfile: cp,
+      unifiedConfluenceZones: confZones,
       showVp: vpOn,
+      showCompositeVp: cvpOn,
+      showCompositeNodes: nodesOn,
       showSessionLevels: lvlOn,
       showActiveNpocs: actOn,
       showMitigatedNpocs: mitOn,
       showConfluence: confOn,
-      showSignals: sigOn,
-      selectedSignalId: selSigId,
     } = overlayStateRef.current;
 
     const dpr = window.devicePixelRatio || 1;
@@ -383,16 +379,37 @@ export function TradingChartTab({
     const boundByDate = new Map<string, (typeof cd.sessionBounds)[number]>();
     for (const b of cd.sessionBounds) boundByDate.set(b.date, b);
 
-    // 1. Subtle Confluence Zones horizontal bands
-    if (confOn && mh.confluenceZones.length > 0) {
-      ctx.fillStyle = 'rgba(245, 158, 11, 0.11)';
-      for (const z of mh.confluenceZones) {
+    // 1. Unified Confluence Zones (active nPOCs + PD-VAH/VAL + 30d Composite levels)
+    if (confOn && confZones.length > 0) {
+      for (const z of confZones) {
         const yTop = series.priceToCoordinate(z.high);
         const yBot = series.priceToCoordinate(z.low);
         if (yTop === null || yBot === null) continue;
-        const top = Math.min(yTop, yBot) - 1.5;
-        const h = Math.max(3, Math.abs(yBot - yTop) + 3);
+        const top = Math.min(yTop, yBot) - 2;
+        const h = Math.max(4, Math.abs(yBot - yTop) + 4);
+        if (top > plotBottom + 4 || top + h < -4) continue;
+
+        ctx.fillStyle = z.hasComposite
+          ? 'rgba(217, 119, 6, 0.16)'
+          : 'rgba(245, 158, 11, 0.11)';
         ctx.fillRect(0, top, plotRight, h);
+
+        if (z.hasComposite) {
+          ctx.strokeStyle = 'rgba(180, 83, 9, 0.45)';
+          ctx.lineWidth = 1;
+          ctx.strokeRect(0, top, plotRight, h);
+        }
+
+        const label = `CONF ×${z.memberCount} · ${z.labels.join('+')}`;
+        ctx.font = '600 9.5px "IBM Plex Mono", monospace';
+        const tw = ctx.measureText(label).width;
+        const rightGutter = cp && cvpOn ? Math.min(116, Math.max(56, plotRight * 0.14)) + 8 : 6;
+        const lx = Math.max(6, plotRight - rightGutter - tw - 6);
+        const ly = Math.max(12, Math.min(plotBottom - 3, top + h / 2 + 3.5));
+        ctx.fillStyle = z.hasComposite ? 'rgba(254, 243, 199, 0.94)' : 'rgba(255, 251, 235, 0.9)';
+        ctx.fillRect(lx - 3, ly - 9.5, tw + 6, 12);
+        ctx.fillStyle = '#92400e';
+        ctx.fillText(label, lx, ly);
       }
     }
 
@@ -561,180 +578,139 @@ export function TradingChartTab({
 
     ctx.restore();
 
-    // 4. Absorption / Exhaustion confluence markers + selected risk/reward box
-    const selSig = selSigId ? ar.signals.find((s) => s.id === selSigId) ?? null : null;
-    if (selSig) {
-      const xSetup = timeScale.timeToCoordinate(selSig.setupChartTime as UTCTimestamp);
-      const xEntry =
-        selSig.triggerChartTime !== null
-          ? timeScale.timeToCoordinate(selSig.triggerChartTime as UTCTimestamp)
-          : xSetup;
-      const exitBarIdx = selSig.outcome?.exitBarIndex ?? selSig.immOutcome?.exitBarIndex ?? null;
-      const exitBar = exitBarIdx !== null ? cd.bars[exitBarIdx] : null;
-      const xExitRaw = exitBar
-        ? timeScale.timeToCoordinate(exitBar.chartTime as UTCTimestamp)
-        : null;
-      const xStart = Math.max(0, xEntry ?? xSetup ?? 0);
-      const xEnd = Math.min(plotRight, xExitRaw !== null ? Math.max(xStart + 24, xExitRaw) : Math.min(plotRight, xStart + 90));
-
-      const entryP = selSig.entryPrice ?? selSig.immEntryPrice;
-      const stopP = selSig.stopPrice ?? selSig.immStopPrice;
-      const exitP = selSig.outcome?.exitPrice ?? selSig.immOutcome?.exitPrice ?? null;
-      const tgtP = ac.exitMode === 'fixed_r' ? (selSig.targetPrice ?? selSig.immTargetPrice) : exitP;
-      const trailPath =
-        ac.exitMode !== 'fixed_r'
-          ? (selSig.outcome?.trailPath ?? selSig.immOutcome?.trailPath ?? [])
-          : [];
-      const yEntry = series.priceToCoordinate(entryP);
-      const yStop = series.priceToCoordinate(stopP);
-      const yTgt = tgtP !== null ? series.priceToCoordinate(tgtP) : null;
-
+    // 3b. 30-day Composite Volume Profile (right-anchored histogram, cPOC, cVAH/cVAL, HVNs, LVNs)
+    if (cp && (cvpOn || nodesOn)) {
       ctx.save();
       ctx.beginPath();
       ctx.rect(0, 0, plotRight, plotBottom);
       ctx.clip();
 
-      const isProfitExit =
-        exitP !== null &&
-        ((selSig.direction === 'BULL' && exitP > entryP) ||
-          (selSig.direction === 'BEAR' && exitP < entryP));
-
-      if (yEntry !== null && yTgt !== null && xEnd > xStart && (ac.exitMode === 'fixed_r' || isProfitExit)) {
-        ctx.fillStyle = 'rgba(16, 185, 129, 0.13)';
-        ctx.fillRect(xStart, Math.min(yEntry, yTgt), xEnd - xStart, Math.max(1, Math.abs(yTgt - yEntry)));
-      }
-      if (yEntry !== null && yStop !== null && xEnd > xStart) {
-        ctx.fillStyle = 'rgba(225, 29, 72, 0.11)';
-        ctx.fillRect(xStart, Math.min(yEntry, yStop), xEnd - xStart, Math.max(1, Math.abs(yStop - yEntry)));
-      }
-
-      const drawPlanLine = (y: number | null, color: string, dash: number[]) => {
-        if (y === null || y < -2 || y > plotBottom + 2) return;
-        ctx.strokeStyle = color;
-        ctx.lineWidth = 1.2;
-        ctx.setLineDash(dash);
-        ctx.beginPath();
-        ctx.moveTo(xStart, y);
-        ctx.lineTo(xEnd, y);
-        ctx.stroke();
-        ctx.setLineDash([]);
-      };
-      drawPlanLine(yEntry, '#0f172a', [4, 3]);
-      drawPlanLine(yStop, 'rgba(225, 29, 72, 0.55)', [3, 3]);
-      if (ac.exitMode === 'fixed_r') {
-        drawPlanLine(yTgt, '#059669', [3, 3]);
-      }
-
-      // Draw stepped Trailing Stop-Loss staircase!
-      if (trailPath.length > 0) {
-        ctx.strokeStyle = '#d97706';
-        ctx.lineWidth = 2;
-        ctx.beginPath();
-        let lastX = xStart;
-        let lastY = series.priceToCoordinate(trailPath[0].stopPrice);
-        if (lastY !== null) {
-          ctx.moveTo(lastX, lastY);
-        }
-        for (let i = 1; i < trailPath.length; i++) {
-          const px = timeScale.timeToCoordinate(trailPath[i].chartTime as UTCTimestamp);
-          const py = series.priceToCoordinate(trailPath[i].stopPrice);
-          if (px === null || py === null) continue;
-          if (lastY !== null) {
-            ctx.lineTo(px, lastY); // horizontal hold
+      if (nodesOn) {
+        // Subtle acceptance bands for Composite HVNs
+        for (const hvn of cp.hvns) {
+          const yTop = series.priceToCoordinate(hvn.zoneHigh);
+          const yBot = series.priceToCoordinate(hvn.zoneLow);
+          const yMid = series.priceToCoordinate(hvn.price);
+          if (yMid === null || yMid < -10 || yMid > plotBottom + 10) continue;
+          if (yTop !== null && yBot !== null) {
+            ctx.fillStyle = 'rgba(14, 116, 144, 0.065)';
+            ctx.fillRect(0, Math.min(yTop, yBot), plotRight, Math.max(2, Math.abs(yBot - yTop)));
           }
-          ctx.lineTo(px, py); // vertical ratchet step
-          lastX = px;
-          lastY = py;
-        }
-        if (lastY !== null && xEnd > lastX) {
-          ctx.lineTo(xEnd, lastY);
-        }
-        ctx.stroke();
-      }
-
-      // Actual exit marker dot for trailing/EOD exit
-      if (exitP !== null && exitBar !== null) {
-        const exX = timeScale.timeToCoordinate(exitBar.chartTime as UTCTimestamp);
-        const exY = series.priceToCoordinate(exitP);
-        if (exX !== null && exY !== null) {
-          ctx.beginPath();
-          ctx.arc(exX, exY, 4.2, 0, Math.PI * 2);
-          ctx.fillStyle = isProfitExit ? '#059669' : '#e11d48';
-          ctx.fill();
-          ctx.strokeStyle = '#ffffff';
-          ctx.lineWidth = 1.2;
-          ctx.stroke();
-        }
-      }
-
-      ctx.restore();
-    }
-
-    if (sigOn && ar.signals.length > 0) {
-      ctx.save();
-      ctx.beginPath();
-      ctx.rect(0, 0, plotRight, plotBottom);
-      ctx.clip();
-      ctx.font = '700 9.5px "IBM Plex Mono", monospace';
-      ctx.textAlign = 'center';
-
-      for (const sig of ar.signals) {
-        const isSelected = sig.id === selSigId;
-        if (sig.status !== 'CONFIRMED' && !isSelected) continue;
-
-        const x = timeScale.timeToCoordinate(sig.setupChartTime as UTCTimestamp);
-        if (x === null || x < -24 || x > plotRight + 24) continue;
-        const anchorPrice = sig.direction === 'BULL' ? sig.setupLow : sig.setupHigh;
-        const yRaw = series.priceToCoordinate(anchorPrice);
-        if (yRaw === null) continue;
-
-        const arrow = sig.direction === 'BULL' ? '▲' : '▼';
-        const base = sig.kind === 'BOTH' ? 'AE' : sig.kind === 'ABS' ? 'A' : 'E';
-        const label = `${base}${arrow}`;
-        const pillW = sig.kind === 'BOTH' ? 28 : 22;
-        const pillH = 14;
-        const py =
-          sig.direction === 'BULL'
-            ? Math.min(plotBottom - pillH - 2, yRaw + 8)
-            : Math.max(2, yRaw - pillH - 8);
-
-        ctx.fillStyle =
-          sig.direction === 'BULL'
-            ? isSelected ? '#0f766e' : 'rgba(15, 118, 110, 0.90)'
-            : isSelected ? '#be123c' : 'rgba(190, 18, 60, 0.90)';
-        ctx.beginPath();
-        ctx.roundRect(x - pillW / 2, py, pillW, pillH, 3);
-        ctx.fill();
-
-        if (isSelected) {
-          ctx.strokeStyle = '#0f172a';
-          ctx.lineWidth = 1.5;
-          ctx.stroke();
-        } else if (sig.lowConfidence) {
-          ctx.strokeStyle = '#f59e0b';
+          ctx.strokeStyle = 'rgba(14, 116, 144, 0.42)';
           ctx.lineWidth = 1;
-          ctx.setLineDash([2, 1.5]);
+          ctx.setLineDash([4, 4]);
+          ctx.beginPath();
+          ctx.moveTo(0, yMid);
+          ctx.lineTo(plotRight, yMid);
           ctx.stroke();
           ctx.setLineDash([]);
+
+          ctx.font = '600 9.5px "IBM Plex Mono", monospace';
+          const lbl = `HVN ${fmtPrice(hvn.price)}`;
+          const tw = ctx.measureText(lbl).width;
+          ctx.fillStyle = 'rgba(236, 254, 255, 0.9)';
+          ctx.fillRect(4, yMid - 12, tw + 6, 11.5);
+          ctx.fillStyle = '#0e7490';
+          ctx.fillText(lbl, 7, yMid - 3);
         }
 
-        ctx.fillStyle = '#ffffff';
-        ctx.fillText(label, x, py + 10.5);
+        // Sharp rejection/air-pocket lines for Composite LVNs
+        for (const lvn of cp.lvns) {
+          const yTop = series.priceToCoordinate(lvn.zoneHigh);
+          const yBot = series.priceToCoordinate(lvn.zoneLow);
+          const yMid = series.priceToCoordinate(lvn.price);
+          if (yMid === null || yMid < -10 || yMid > plotBottom + 10) continue;
+          if (yTop !== null && yBot !== null) {
+            ctx.fillStyle = 'rgba(192, 38, 211, 0.055)';
+            ctx.fillRect(0, Math.min(yTop, yBot), plotRight, Math.max(2, Math.abs(yBot - yTop)));
+          }
+          ctx.strokeStyle = 'rgba(162, 28, 175, 0.58)';
+          ctx.lineWidth = 1.1;
+          ctx.setLineDash([3, 3]);
+          ctx.beginPath();
+          ctx.moveTo(0, yMid);
+          ctx.lineTo(plotRight, yMid);
+          ctx.stroke();
+          ctx.setLineDash([]);
 
-        // Draw crisp Gate 4 trigger dot on the confirmation bar
-        if (sig.status === 'CONFIRMED' && sig.triggerChartTime !== null && sig.entryPrice !== null) {
-          const tx = timeScale.timeToCoordinate(sig.triggerChartTime as UTCTimestamp);
-          const ty = series.priceToCoordinate(sig.entryPrice);
-          if (tx !== null && ty !== null) {
-            ctx.beginPath();
-            ctx.arc(tx, ty, isSelected ? 4 : 2.8, 0, Math.PI * 2);
-            ctx.fillStyle = sig.direction === 'BULL' ? '#10b981' : '#f43f5e';
-            ctx.fill();
-            ctx.strokeStyle = '#ffffff';
-            ctx.lineWidth = 1;
-            ctx.stroke();
+          ctx.font = '600 9.5px "IBM Plex Mono", monospace';
+          const lbl = `LVN ${fmtPrice(lvn.price)}`;
+          const tw = ctx.measureText(lbl).width;
+          ctx.fillStyle = 'rgba(253, 244, 255, 0.92)';
+          ctx.fillRect(4, yMid - 12, tw + 6, 11.5);
+          ctx.fillStyle = '#86198f';
+          ctx.fillText(lbl, 7, yMid - 3);
+        }
+      }
+
+      if (cvpOn) {
+        const maxHistW = Math.min(116, Math.max(56, plotRight * 0.14));
+        const maxVol = Math.max(cp.pocVolume, 1);
+
+        // Soft 70% Composite Value Area backing
+        const yVah = series.priceToCoordinate(cp.vah);
+        const yVal = series.priceToCoordinate(cp.val);
+        if (yVah !== null && yVal !== null) {
+          ctx.fillStyle = 'rgba(67, 56, 202, 0.045)';
+          ctx.fillRect(
+            plotRight - maxHistW,
+            Math.min(yVah, yVal),
+            maxHistW,
+            Math.max(1, Math.abs(yVal - yVah)),
+          );
+        }
+
+        // Right-anchored composite histogram bars (growing leftward from plotRight)
+        for (let i = 0; i < cp.bins.length; i++) {
+          const bin = cp.bins[i];
+          if (bin.totalVolume <= 0) continue;
+          const yTop = series.priceToCoordinate(bin.high);
+          const yBot = series.priceToCoordinate(bin.low);
+          if (yTop === null || yBot === null) continue;
+          const topY = Math.min(yTop, yBot);
+          const barH = Math.max(1, Math.abs(yBot - yTop) - 0.35);
+          if (topY > plotBottom + 2 || topY + barH < -2) continue;
+
+          const totalW = (bin.totalVolume / maxVol) * maxHistW;
+          const upW = (bin.upVolume / maxVol) * maxHistW;
+          const dnW = Math.max(0, totalW - upW);
+          const alpha = bin.isPoc ? 0.56 : bin.inValueArea ? 0.30 : 0.13;
+
+          if (dnW > 0.3) {
+            ctx.fillStyle = `rgba(190, 18, 60, ${alpha})`;
+            ctx.fillRect(plotRight - dnW, topY, dnW, barH);
+          }
+          if (upW > 0.3) {
+            ctx.fillStyle = `rgba(67, 56, 202, ${alpha})`;
+            ctx.fillRect(plotRight - dnW - upW, topY, upW, barH);
           }
         }
+
+        // cVAH / cVAL dashed boundary lines
+        const drawCompLine = (price: number, color: string, width: number, dash: number[], label: string) => {
+          const y = series.priceToCoordinate(price);
+          if (y === null || y < -2 || y > plotBottom + 2) return;
+          ctx.strokeStyle = color;
+          ctx.lineWidth = width;
+          ctx.setLineDash(dash);
+          ctx.beginPath();
+          ctx.moveTo(0, y);
+          ctx.lineTo(plotRight, y);
+          ctx.stroke();
+          ctx.setLineDash([]);
+
+          ctx.font = '600 9.5px "IBM Plex Mono", monospace';
+          const tw = ctx.measureText(label).width;
+          const lx = Math.max(6, plotRight - maxHistW - tw - 10);
+          ctx.fillStyle = 'rgba(238, 242, 255, 0.92)';
+          ctx.fillRect(lx - 3, y - 12.5, tw + 6, 11.5);
+          ctx.fillStyle = '#3730a3';
+          ctx.fillText(label, lx, y - 3.5);
+        };
+
+        drawCompLine(cp.vah, 'rgba(67, 56, 202, 0.58)', 1.15, [6, 4], `cVAH ${fmtPrice(cp.vah)}`);
+        drawCompLine(cp.val, 'rgba(67, 56, 202, 0.58)', 1.15, [6, 4], `cVAL ${fmtPrice(cp.val)}`);
+        drawCompLine(cp.poc, 'rgba(67, 56, 202, 0.95)', 1.85, [], `cPOC ${fmtPrice(cp.poc)}`);
       }
 
       ctx.restore();
@@ -762,38 +738,23 @@ export function TradingChartTab({
       ctx.restore();
     }
 
-    // Right-axis badges for selected signal Entry / Stop / Target
-    if (selSig && rightScaleWidth > 20) {
-      ctx.save();
-      ctx.font = '600 9.5px "IBM Plex Mono", monospace';
-      ctx.textAlign = 'center';
-      const entryP = selSig.entryPrice ?? selSig.immEntryPrice;
-      const stopP = selSig.stopPrice ?? selSig.immStopPrice;
-      const exitOrTgt =
-        ac.exitMode === 'fixed_r'
-          ? (selSig.targetPrice ?? selSig.immTargetPrice)
-          : (selSig.outcome?.exitPrice ?? selSig.immOutcome?.exitPrice ?? selSig.targetPrice ?? selSig.immTargetPrice);
-      const isProfitExit =
-        (selSig.direction === 'BULL' && exitOrTgt > entryP) ||
-        (selSig.direction === 'BEAR' && exitOrTgt < entryP);
-      const tags = [
-        { p: exitOrTgt, bg: ac.exitMode === 'fixed_r' || isProfitExit ? '#059669' : '#d97706' },
-        { p: entryP, bg: '#0f172a' },
-        { p: stopP, bg: '#e11d48' },
-      ];
-      for (const t of tags) {
-        const y = series.priceToCoordinate(t.p);
-        if (y === null || y < 8 || y > plotBottom - 8) continue;
+    // Right-axis price badge for 30-day Composite POC (distinct indigo gutter tag)
+    if (cp && cvpOn && rightScaleWidth > 20) {
+      const y = series.priceToCoordinate(cp.poc);
+      if (y !== null && y >= 8 && y <= plotBottom - 8) {
+        ctx.save();
+        ctx.font = '600 10px "IBM Plex Mono", monospace';
         const bw = Math.min(rightScaleWidth - 4, 72);
         const bx = plotRight + 2;
-        ctx.fillStyle = t.bg;
+        ctx.fillStyle = '#4338ca';
         ctx.beginPath();
-        ctx.roundRect(bx, y - 7.5, bw, 15, 3);
+        ctx.roundRect(bx, y - 8, bw, 16, 3);
         ctx.fill();
         ctx.fillStyle = '#ffffff';
-        ctx.fillText(fmtPrice(t.p), bx + bw / 2, y + 3.2);
+        ctx.textAlign = 'center';
+        ctx.fillText(fmtPrice(cp.poc), bx + bw / 2, y + 3.5);
+        ctx.restore();
       }
-      ctx.restore();
     }
   }, []);
 
@@ -1179,38 +1140,17 @@ export function TradingChartTab({
     scheduleOverlayDraw();
   }, [
     showVp,
+    showCompositeVp,
+    showCompositeNodes,
+    compositeProfile,
+    unifiedConfluenceZones,
     showSessionLevels,
     showActiveNpocs,
     showMitigatedNpocs,
     showConfluence,
     showCvd,
-    showSignals,
-    showScorecard,
-    selectedSignalId,
-    absResult,
     scheduleOverlayDraw,
   ]);
-
-  const handleSelectSignal = (sig: AbsorptionSignal) => {
-    setSelectedSignalId(sig.id);
-    setShowSignals(true);
-    const priceChart = priceChartRef.current;
-    const cvdChart = cvdChartRef.current;
-    if (!priceChart || !cvdChart || cvdData.bars.length === 0) return;
-
-    const center = sig.setupBarIndex;
-    const from = Math.max(0, center - 18);
-    const to = Math.min(cvdData.bars.length + 4, center + 28);
-    priceChart.priceScale('right').applyOptions({ autoScale: true });
-    cvdChart.priceScale('right').applyOptions({ autoScale: true });
-    syncingRangeRef.current = true;
-    priceChart.timeScale().setVisibleLogicalRange({ from, to });
-    if (showCvdRef.current) {
-      cvdChart.timeScale().setVisibleLogicalRange({ from, to });
-    }
-    syncingRangeRef.current = false;
-    scheduleOverlayDraw();
-  };
 
   const jumpToDays = (days: number) => {
     const priceChart = priceChartRef.current;
@@ -1288,6 +1228,12 @@ export function TradingChartTab({
           {mergedHistory && (
             <span className="text-[11px] font-mono tabular-nums text-slate-500 hidden sm:inline">
               {mergedHistory.instrument.symbol} · {mergedHistory.sessions.length}d · Lot {mergedHistory.instrument.lotsize} · {activeNpocCount} active nPOC
+              {unifiedConfluenceZones.length > 0 && (
+                <span className="text-amber-700 font-semibold ml-1.5">· {unifiedConfluenceZones.length} conf</span>
+              )}
+              {compositeProfile && (
+                <span className="text-indigo-700 font-semibold ml-1.5">· cPOC {fmtPrice(compositeProfile.poc)}</span>
+              )}
               {mergedHistory.summaryOnly ? (
                 <span className="text-amber-700 font-sans font-medium ml-1.5">· Daily VP (1m sync pending)</span>
               ) : isLiveConnected ? (
@@ -1352,18 +1298,13 @@ export function TradingChartTab({
         <div className="flex flex-wrap items-center gap-1.5">
           {[
             { label: '30d VP', active: showVp, toggle: () => setShowVp((v) => !v), activeCls: 'bg-cyan-50 border-cyan-300 text-cyan-900' },
+            { label: 'cVP', active: showCompositeVp, toggle: () => setShowCompositeVp((v) => !v), activeCls: 'bg-indigo-50 border-indigo-300 text-indigo-900' },
+            { label: 'HVN/LVN', active: showCompositeNodes, toggle: () => setShowCompositeNodes((v) => !v), activeCls: 'bg-fuchsia-50 border-fuchsia-300 text-fuchsia-900' },
             { label: 'VAH/POC/VAL', active: showSessionLevels, toggle: () => setShowSessionLevels((v) => !v), activeCls: 'bg-slate-100 border-slate-300 text-slate-900' },
             { label: 'nPOCs', active: showActiveNpocs, toggle: () => setShowActiveNpocs((v) => !v), activeCls: 'bg-amber-50 border-amber-300 text-amber-900' },
             { label: 'Mitigated', active: showMitigatedNpocs, toggle: () => setShowMitigatedNpocs((v) => !v), activeCls: 'bg-slate-100 border-slate-300 text-slate-700' },
             { label: 'Conf', active: showConfluence, toggle: () => setShowConfluence((v) => !v), activeCls: 'bg-amber-50 border-amber-200 text-amber-800' },
             { label: 'CVD 1D', active: showCvd, toggle: () => setShowCvd((v) => !v), activeCls: 'bg-teal-50 border-teal-300 text-teal-900' },
-            { label: 'ABS/EXH', active: showSignals, toggle: () => setShowSignals((v) => !v), activeCls: 'bg-rose-50 border-rose-300 text-rose-900' },
-            {
-              label: `Scorecard · ${absResult.scorecard.confirmedCount}`,
-              active: showScorecard,
-              toggle: () => setShowScorecard((v) => !v),
-              activeCls: 'bg-slate-900 border-slate-900 text-white',
-            },
           ].map((btn) => (
             <button
               key={btn.label}
@@ -1415,8 +1356,8 @@ export function TradingChartTab({
         </div>
       )}
 
-      {/* Main Chart Card + Collapsible 4-Gate Scorecard Panel */}
-      <div className="flex-1 min-h-0 flex flex-col lg:flex-row gap-2.5">
+      {/* Main Chart Card */}
+      <div className="flex-1 min-h-0 flex">
         <div className="flex-1 min-w-0 min-h-[420px] bg-white border border-slate-200 rounded-lg overflow-hidden flex flex-col relative">
         {loading && !mergedHistory && (
           <div className="absolute inset-0 z-20 bg-white/90 flex flex-col items-center justify-center gap-2 text-xs text-slate-600">
@@ -1531,21 +1472,6 @@ export function TradingChartTab({
           <div ref={cvdContainerRef} className="w-full flex-1 min-h-0" />
         </div>
         </div>
-
-        {showScorecard && mergedHistory && (
-          <SignalScorecardPanel
-            symbol={mergedHistory.instrument.symbol}
-            sessionsCount={mergedHistory.sessions.length}
-            timeframe={timeframe}
-            signals={absResult.signals}
-            scorecard={absResult.scorecard}
-            selectedSignalId={selectedSignalId}
-            config={absConfig}
-            onConfigChange={setAbsConfig}
-            onSelectSignal={handleSelectSignal}
-            onClose={() => setShowScorecard(false)}
-          />
-        )}
       </div>
     </div>
   );

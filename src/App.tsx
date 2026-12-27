@@ -10,16 +10,20 @@ import {
 import { SetupPanel } from './components/SetupPanel.tsx';
 import { RadarDashboard } from './components/RadarDashboard.tsx';
 import { TradingChartTab } from './components/TradingChartTab.tsx';
+import { PlaybookTab } from './components/PlaybookTab.tsx';
+import { PaperTradingTab } from './components/PaperTradingTab.tsx';
 import type {
   HealthResponse,
   InstrumentRecord,
   LiveEngineSnapshot,
+  PaperStateResponse,
+  PlaybookBoardResponse,
   RadarCloudStatus,
   RadarSnapshot,
   RadarStoredEntry,
 } from './types.ts';
 
-type ActiveTab = 'radar' | 'chart' | 'setup';
+type ActiveTab = 'radar' | 'playbook' | 'paper' | 'chart' | 'setup';
 
 function todayIstIso(): string {
   return new Intl.DateTimeFormat('en-CA', {
@@ -46,6 +50,13 @@ export default function App() {
   const [radarActionPending, setRadarActionPending] = useState(false);
   const [syncingLive, setSyncingLive] = useState(false);
   const [syncError, setSyncError] = useState<string | null>(null);
+  const [playbookBoard, setPlaybookBoard] = useState<PlaybookBoardResponse | null>(null);
+  const [playbookLoading, setPlaybookLoading] = useState(false);
+  const [paperState, setPaperState] = useState<PaperStateResponse | null>(null);
+  const [paperLoading, setPaperLoading] = useState(false);
+  const [paperError, setPaperError] = useState<string | null>(null);
+  const [testingTelegram, setTestingTelegram] = useState(false);
+  const [telegramSetupMsg, setTelegramSetupMsg] = useState<{ tone: 'ok' | 'error'; text: string } | null>(null);
 
   // Firestore cloud backup state for compact Radar index
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
@@ -333,7 +344,10 @@ export default function App() {
         const isOfflineMsg =
           shortMsg.toLowerCase().includes('offline') ||
           shortMsg.toLowerCase().includes('unavailable') ||
-          shortMsg.toLowerCase().includes('could not reach');
+          shortMsg.toLowerCase().includes('could not reach') ||
+          shortMsg.toLowerCase().includes('timed out') ||
+          shortMsg.toLowerCase().includes('timeout') ||
+          shortMsg.toLowerCase().includes('abort');
 
         if (isOfflineMsg && retryCount < MAX_AUTO_RETRIES) {
           const delayMs = retryCount === 0 ? 4_000 : 10_000;
@@ -481,6 +495,35 @@ export default function App() {
     }
   };
 
+  const handleTestTelegramFromSetup = useCallback(async () => {
+    setTestingTelegram(true);
+    setTelegramSetupMsg(null);
+    try {
+      const res = await fetch('/api/paper/test-telegram', { method: 'POST' });
+      const payload = (await res.json()) as PaperStateResponse & { error?: string };
+      if (!res.ok) {
+        setTelegramSetupMsg({
+          tone: 'error',
+          text: payload.error || 'Telegram rejected the test alert.',
+        });
+        return;
+      }
+      setPaperState(payload);
+      await fetchHealth();
+      setTelegramSetupMsg({
+        tone: 'ok',
+        text: 'Test alert sent successfully to your Telegram chat.',
+      });
+    } catch (err) {
+      setTelegramSetupMsg({
+        tone: 'error',
+        text: err instanceof Error ? err.message : 'Network error sending test alert.',
+      });
+    } finally {
+      setTestingTelegram(false);
+    }
+  }, [fetchHealth]);
+
   const handleRadarAction = useCallback(async (action: 'start' | 'pause' | 'rebuild') => {
     setRadarActionPending(true);
     try {
@@ -548,6 +591,92 @@ export default function App() {
     }
   }, [radarSnapshot]);
 
+  const fetchPlaybookBoard = useCallback(async (force = false) => {
+    setPlaybookLoading(true);
+    try {
+      const res = force
+        ? await fetch('/api/playbook/refresh', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ force: true }),
+          })
+        : await fetch('/api/playbook/board', { cache: 'no-store' });
+      if (res.ok) {
+        const data = (await res.json()) as PlaybookBoardResponse;
+        setPlaybookBoard(data);
+      }
+    } catch {
+      // keep previous board visible
+    } finally {
+      setPlaybookLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (tab !== 'playbook') return;
+    void fetchPlaybookBoard(false);
+    const intervalMs = playbookBoard?.state === 'scanning' ? 2_500 : 8_000;
+    const timer = setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void fetchPlaybookBoard(false);
+      }
+    }, intervalMs);
+    return () => clearInterval(timer);
+  }, [tab, playbookBoard?.state, fetchPlaybookBoard]);
+
+  const fetchPaperState = useCallback(async () => {
+    try {
+      const res = await fetch('/api/paper/state', { cache: 'no-store' });
+      if (res.ok) {
+        setPaperState((await res.json()) as PaperStateResponse);
+        setPaperError(null);
+      }
+    } catch {
+      // keep previous snapshot
+    }
+  }, []);
+
+  useEffect(() => {
+    if (tab !== 'paper') return;
+    void fetchPaperState();
+    const timer = setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void fetchPaperState();
+      }
+    }, 3_000);
+    return () => clearInterval(timer);
+  }, [tab, fetchPaperState]);
+
+  const callPaperPost = useCallback(async (path: string, body?: unknown) => {
+    setPaperLoading(true);
+    setPaperError(null);
+    try {
+      const res = await fetch(path, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+      });
+      const payload = (await res.json()) as PaperStateResponse & { error?: string; state?: PaperStateResponse };
+      if (!res.ok) {
+        if (payload.state) setPaperState(payload.state);
+        setPaperError(payload.error || 'Paper trading action failed.');
+        return false;
+      }
+      setPaperState(payload);
+      return true;
+    } catch (err) {
+      setPaperError(err instanceof Error ? err.message : 'Network error updating paper account.');
+      return false;
+    } finally {
+      setPaperLoading(false);
+    }
+  }, []);
+
+  const handlePaperBuyFromPlaybook = useCallback(async (token: string) => {
+    setTab('paper');
+    await callPaperPost('/api/paper/manual-buy', { token });
+  }, [callPaperPost]);
+
   const handlePrimaryAction = () => {
     if (tab === 'radar') {
       const st = radarSnapshot?.progress.state;
@@ -558,6 +687,10 @@ export default function App() {
       } else {
         handleRadarAction('rebuild');
       }
+    } else if (tab === 'playbook') {
+      void fetchPlaybookBoard(false);
+    } else if (tab === 'paper') {
+      void callPaperPost('/api/paper/scan-now');
     } else if (tab === 'chart') {
       triggerBackendSyncNow();
     } else {
@@ -583,6 +716,8 @@ export default function App() {
           <nav className="flex items-center gap-5 sm:gap-8 text-sm font-medium overflow-x-auto">
             {[
               { id: 'radar' as const, label: 'Radar' },
+              { id: 'playbook' as const, label: 'Playbook' },
+              { id: 'paper' as const, label: 'Paper' },
               { id: 'chart' as const, label: 'Chart' },
               { id: 'setup' as const, label: 'Setup' },
             ].map((item) => (
@@ -604,7 +739,7 @@ export default function App() {
           <button
             type="button"
             onClick={handlePrimaryAction}
-            disabled={syncingLive || radarActionPending}
+            disabled={syncingLive || radarActionPending || (tab === 'playbook' && playbookLoading) || (tab === 'paper' && paperLoading)}
             className="px-4 py-2 text-xs font-semibold bg-slate-900 text-white rounded-lg hover:bg-slate-800 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             {tab === 'radar'
@@ -613,11 +748,19 @@ export default function App() {
                 : radarSnapshot?.progress.state === 'paused' || (radarSnapshot && radarSnapshot.progress.pendingCount > 0)
                   ? 'Resume Index'
                   : 'Refresh Levels'
-              : tab === 'chart'
-                ? syncingLive
-                  ? 'Syncing...'
-                  : 'Sync Live'
-                : 'Open Radar'}
+              : tab === 'playbook'
+                ? playbookLoading
+                  ? 'Updating...'
+                  : 'Refresh Scan'
+                : tab === 'paper'
+                  ? paperLoading
+                    ? 'Scanning...'
+                    : 'Scan Now'
+                  : tab === 'chart'
+                    ? syncingLive
+                      ? 'Syncing...'
+                      : 'Sync Live'
+                    : 'Open Radar'}
           </button>
         </div>
       </header>
@@ -653,6 +796,32 @@ export default function App() {
             onSignInCloud={handleSignInCloud}
             onSignOutCloud={handleSignOutCloud}
             onSyncCloudNow={() => { void syncRadarToCloud(); }}
+          />
+        )}
+
+        {/* PLAYBOOK: Simplified 30-day Zone Action Queue + Next Steps Prep Card */}
+        {tab === 'playbook' && (
+          <PlaybookTab
+            board={playbookBoard}
+            loading={playbookLoading}
+            onRefresh={(force) => { void fetchPlaybookBoard(force); }}
+            onOpenChart={handleOpenFromRadar}
+            onPaperBuy={(token) => { void handlePaperBuyFromPlaybook(token); }}
+          />
+        )}
+
+        {/* PAPER: Continuous Playbook Level Study (Real Angel One OPTSTK) */}
+        {tab === 'paper' && (
+          <PaperTradingTab
+            paper={paperState}
+            loading={paperLoading}
+            error={paperError}
+            onScanNow={() => { void callPaperPost('/api/paper/scan-now'); }}
+            onClosePosition={(positionId) => { void callPaperPost('/api/paper/close', { positionId }); }}
+            onCloseAll={() => { void callPaperPost('/api/paper/close-all'); }}
+            onClearAll={() => { void callPaperPost('/api/paper/clear'); }}
+            onTestTelegram={() => { void callPaperPost('/api/paper/test-telegram'); }}
+            onOpenChart={handleOpenFromRadar}
           />
         )}
 
@@ -697,7 +866,10 @@ export default function App() {
           <SetupPanel
             health={health}
             refreshing={refreshingScrip}
+            testingTelegram={testingTelegram}
+            telegramMessage={telegramSetupMsg}
             onRefreshScripMaster={handleRefreshScripMaster}
+            onTestTelegram={() => { void handleTestTelegramFromSetup(); }}
           />
         )}
       </main>

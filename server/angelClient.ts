@@ -3,8 +3,42 @@ import { generateTotp } from './totp.ts';
 const ANGEL_BASE_URL = 'https://apiconnect.angelone.in';
 const LOGIN_PATH = '/rest/auth/angelbroking/user/v1/loginByPassword';
 const CANDLE_PATH = '/rest/secure/angelbroking/historical/v1/getCandleData';
+const QUOTE_PATH = '/rest/secure/angelbroking/market/v1/quote/';
+const GREEK_PATH = '/rest/secure/angelbroking/marketData/v1/optionGreek';
 
 export type AngelExchange = 'NSE' | 'NFO' | 'BSE' | 'BFO' | 'MCX' | 'CDS';
+
+export interface AngelMarketQuote {
+  exchange: string;
+  symbolToken: string;
+  tradingSymbol: string;
+  ltp: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  tradeVolume: number;
+  opnInterest: number;
+  upperCircuit: number;
+  lowerCircuit: number;
+  bestBid: number;
+  bestBidQty: number;
+  bestAsk: number;
+  bestAskQty: number;
+}
+
+export interface AngelOptionGreek {
+  name: string;
+  expiry: string;
+  strikePrice: number;
+  optionType: 'CE' | 'PE';
+  delta: number;
+  gamma: number;
+  theta: number;
+  vega: number;
+  impliedVolatility: number;
+  tradeVolume: number;
+}
 
 export interface CandleBar {
   timestamp: string; // ISO string from Angel One (+05:30)
@@ -160,6 +194,180 @@ class AngelClient {
       apiKey: creds.apiKey,
       clientCode: creds.clientCode,
     };
+  }
+
+  /**
+   * Fetches real Angel One market quotes (up to 50 tokens per batch) in FULL mode
+   * including live LTP, prior close, volume, OI, circuits, and top-of-book bid/ask depth.
+   */
+  async fetchMarketQuotes(
+    exchange: AngelExchange,
+    tokens: string[],
+    mode: 'FULL' | 'LTP' = 'FULL',
+  ): Promise<Map<string, AngelMarketQuote>> {
+    const out = new Map<string, AngelMarketQuote>();
+    const uniqueTokens = Array.from(new Set(tokens.map((t) => t.trim()).filter((t) => /^\d+$/.test(t))));
+    if (uniqueTokens.length === 0) return out;
+
+    const creds = this.getCredentials();
+    const batches: string[][] = [];
+    for (let i = 0; i < uniqueTokens.length; i += 50) {
+      batches.push(uniqueTokens.slice(i, i + 50));
+    }
+
+    for (const batch of batches) {
+      let forceRelogin = false;
+      for (let attempt = 0; attempt <= 2; attempt++) {
+        const session = await this.ensureSession(forceRelogin);
+        forceRelogin = false;
+        const payload = await this.enqueueRateLimited(async () => {
+          const res = await fetch(`${ANGEL_BASE_URL}${QUOTE_PATH}`, {
+            method: 'POST',
+            headers: this.baseHeaders(creds.apiKey, session.jwtToken),
+            body: JSON.stringify({
+              mode,
+              exchangeTokens: { [exchange]: batch },
+            }),
+            signal: AbortSignal.timeout(12_000),
+          });
+          const body = (await res.json().catch(() => null)) as {
+            status?: boolean;
+            message?: string;
+            errorcode?: string;
+            data?: {
+              fetched?: Array<{
+                exchange?: string;
+                symbolToken?: string;
+                tradingSymbol?: string;
+                ltp?: number;
+                open?: number;
+                high?: number;
+                low?: number;
+                close?: number;
+                tradeVolume?: number;
+                opnInterest?: number;
+                upperCircuit?: number;
+                lowerCircuit?: number;
+                depth?: {
+                  buy?: Array<{ price?: number; quantity?: number }>;
+                  sell?: Array<{ price?: number; quantity?: number }>;
+                };
+              }>;
+            };
+          } | null;
+          return { res, body };
+        }, 'high');
+
+        const code = String(payload.body?.errorcode || '').toUpperCase();
+        if (attempt < 2 && (payload.res.status === 401 || code === 'AG8001' || code === 'AG8002' || code === 'AB1010')) {
+          this.session = null;
+          forceRelogin = true;
+          continue;
+        }
+        if (attempt < 2 && (payload.res.status === 429 || payload.res.status >= 500 || code === 'AB1004')) {
+          const delayMs = 600 * (attempt + 1);
+          this.cooldownUntilMs = Math.max(this.cooldownUntilMs, Date.now() + delayMs);
+          await new Promise((r) => setTimeout(r, delayMs));
+          continue;
+        }
+        if (!payload.res.ok || !payload.body?.status) {
+          throw new AngelApiError(
+            payload.body?.message || `Angel One quote API failed (HTTP ${payload.res.status}).`,
+            payload.res.status || 502,
+            code || 'QUOTE_FAILED',
+          );
+        }
+
+        const fetched = payload.body.data?.fetched ?? [];
+        for (const item of fetched) {
+          const tok = String(item.symbolToken || '').trim();
+          if (!tok) continue;
+          const topBid = item.depth?.buy?.[0];
+          const topAsk = item.depth?.sell?.[0];
+          out.set(tok, {
+            exchange: String(item.exchange || exchange),
+            symbolToken: tok,
+            tradingSymbol: String(item.tradingSymbol || ''),
+            ltp: Number(item.ltp || 0),
+            open: Number(item.open || 0),
+            high: Number(item.high || 0),
+            low: Number(item.low || 0),
+            close: Number(item.close || 0),
+            tradeVolume: Number(item.tradeVolume || 0),
+            opnInterest: Number(item.opnInterest || 0),
+            upperCircuit: Number(item.upperCircuit || 0),
+            lowerCircuit: Number(item.lowerCircuit || 0),
+            bestBid: Number(topBid?.price || 0),
+            bestBidQty: Number(topBid?.quantity || 0),
+            bestAsk: Number(topAsk?.price || 0),
+            bestAskQty: Number(topAsk?.quantity || 0),
+          });
+        }
+        break;
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Fetches official Angel One option Greeks (delta, gamma, theta, vega, IV)
+   * for a stock underlying & expiry. Returns empty list cleanly if unavailable.
+   */
+  async fetchOptionGreeks(name: string, expirydate: string): Promise<AngelOptionGreek[]> {
+    const cleanName = name.trim().toUpperCase();
+    const cleanExp = expirydate.trim().toUpperCase();
+    if (!cleanName || !cleanExp) return [];
+
+    const creds = this.getCredentials();
+    const session = await this.ensureSession(false);
+
+    const { res, body } = await this.enqueueRateLimited(async () => {
+      const r = await fetch(`${ANGEL_BASE_URL}${GREEK_PATH}`, {
+        method: 'POST',
+        headers: this.baseHeaders(creds.apiKey, session.jwtToken),
+        body: JSON.stringify({ name: cleanName, expirydate: cleanExp }),
+        signal: AbortSignal.timeout(10_000),
+      });
+      const b = (await r.json().catch(() => null)) as {
+        status?: boolean;
+        data?: Array<{
+          name?: string;
+          expiry?: string;
+          strikePrice?: string | number;
+          optionType?: string;
+          delta?: string | number;
+          gamma?: string | number;
+          theta?: string | number;
+          vega?: string | number;
+          impliedVolatility?: string | number;
+          tradeVolume?: string | number;
+        }>;
+      } | null;
+      return { res: r, body: b };
+    }, 'background');
+
+    if (!res.ok || !body?.status || !Array.isArray(body.data)) {
+      return [];
+    }
+
+    const out: AngelOptionGreek[] = [];
+    for (const row of body.data) {
+      const ot = String(row.optionType || '').toUpperCase();
+      if (ot !== 'CE' && ot !== 'PE') continue;
+      out.push({
+        name: String(row.name || cleanName),
+        expiry: String(row.expiry || cleanExp),
+        strikePrice: Number(row.strikePrice || 0),
+        optionType: ot,
+        delta: Number(row.delta || 0),
+        gamma: Number(row.gamma || 0),
+        theta: Number(row.theta || 0),
+        vega: Number(row.vega || 0),
+        impliedVolatility: Number(row.impliedVolatility || 0),
+        tradeVolume: Number(row.tradeVolume || 0),
+      });
+    }
+    return out;
   }
 
   private getCredentials() {

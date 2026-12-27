@@ -6,6 +6,7 @@ const SCRIP_MASTER_URLS = [
   'https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json',
 ];
 const SCRIP_CACHE_FILE = path.join(process.cwd(), 'data', 'store', 'scrip-master-cache.json');
+const OPTION_CACHE_FILE = path.join(process.cwd(), 'data', 'store', 'option-master-cache.json');
 const RADAR_INDEX_FILE = path.join(process.cwd(), 'data', 'store', 'radar-index.json');
 const REMOTE_RETRY_COOLDOWN_MS = 10 * 60_000;
 
@@ -37,10 +38,25 @@ export interface InstrumentRecord {
   category: 'FUT' | 'EQ' | 'IDX';
 }
 
+export interface OptionInstrumentRecord {
+  token: string;
+  symbol: string;
+  name: string;
+  expiry: string;
+  expirySortKey: number;
+  strike: number;
+  optionType: 'CE' | 'PE';
+  lotsize: number;
+  tickSize: number;
+  freezeQty: number;
+  exch_seg: string;
+}
+
 export interface ScripMasterStatus {
   state: 'idle' | 'loading' | 'ready' | 'error';
   totalRawCount: number;
   indexedCount: number;
+  optionsCount?: number;
   loadedAtIso: string | null;
   lastModifiedHeader: string | null;
   istDay: string | null;
@@ -84,6 +100,8 @@ function parseExpirySortKey(expiry: string): number {
 class ScripMasterStore {
   private entries: InstrumentRecord[] = [];
   private byKey = new Map<string, InstrumentRecord>();
+  private optionsByName = new Map<string, OptionInstrumentRecord[]>();
+  private optionsCount = 0;
   private loadingPromise: Promise<void> | null = null;
   private lastRemoteFailAtMs = 0;
   private usingFallback = false;
@@ -91,6 +109,7 @@ class ScripMasterStore {
     state: 'idle',
     totalRawCount: 0,
     indexedCount: 0,
+    optionsCount: 0,
     loadedAtIso: null,
     lastModifiedHeader: null,
     istDay: null,
@@ -98,7 +117,11 @@ class ScripMasterStore {
   };
 
   getStatus(): ScripMasterStatus {
-    return { ...this.status };
+    return { ...this.status, optionsCount: this.optionsCount };
+  }
+
+  getOptionsCount(): number {
+    return this.optionsCount;
   }
 
   async ensureLoaded(forceRefresh = false): Promise<void> {
@@ -165,49 +188,85 @@ class ScripMasterStore {
 
       const indexed: InstrumentRecord[] = [];
       const nextByKey = new Map<string, InstrumentRecord>();
+      const nextOptions: OptionInstrumentRecord[] = [];
+      const nextOptionsByName = new Map<string, OptionInstrumentRecord[]>();
       const [ty, tm, td] = todayIst.split('-').map(Number);
       const todayUtcMs = Date.UTC(ty, tm - 1, td);
       const maxExpiryUtcMs = todayUtcMs + 100 * 86_400_000;
+      const maxOptExpiryUtcMs = todayUtcMs + 75 * 86_400_000;
 
       for (let i = 0; i < raw.length; i++) {
         const item = raw[i];
         const seg = (item.exch_seg || '').toUpperCase();
+        if (seg !== 'NFO') continue;
         const type = (item.instrumenttype || '').toUpperCase();
         const symbol = item.symbol || '';
-
-        // Strictly NFO FUTSTK/FUTIDX front-month + next-month contracts only (drop EQ, IDX, BFO, far expiries).
-        if (seg !== 'NFO' || (type !== 'FUTSTK' && type !== 'FUTIDX')) continue;
-        if (symbol.toUpperCase().includes('NSETEST') || String(item.name || '').toUpperCase().includes('NSETEST')) continue;
+        const nameUpper = String(item.name || '').trim().toUpperCase();
+        if (!nameUpper || symbol.toUpperCase().includes('NSETEST') || nameUpper.includes('NSETEST')) continue;
 
         const expirySortKey = parseExpirySortKey(item.expiry || '');
-        if (expirySortKey < todayUtcMs || expirySortKey > maxExpiryUtcMs) continue;
+        if (expirySortKey < todayUtcMs) continue;
 
         const rawTickPaise = Number(item.tick_size);
-        const tickSize = Number.isFinite(rawTickPaise) && rawTickPaise > 0 ? rawTickPaise / 100 : 0;
+        const tickSize = Number.isFinite(rawTickPaise) && rawTickPaise > 0 ? rawTickPaise / 100 : 0.05;
         const lotsize = Number.parseInt(item.lotsize || '1', 10);
         const freezeQty = Number.parseInt(item.freeze_qty || '0', 10);
 
-        const rec: InstrumentRecord = {
-          token: String(item.token || ''),
-          symbol,
-          name: String(item.name || ''),
-          expiry: String(item.expiry || ''),
-          expirySortKey,
-          lotsize: Number.isFinite(lotsize) && lotsize > 0 ? lotsize : 1,
-          instrumenttype: type,
-          exch_seg: seg,
-          rawTickSizePaise: Number.isFinite(rawTickPaise) ? rawTickPaise : 0,
-          tickSize,
-          freezeQty: Number.isFinite(freezeQty) && freezeQty > 0 ? freezeQty : 0,
-          category: 'FUT',
-        };
-
-        indexed.push(rec);
-        nextByKey.set(`${seg}:${rec.token}`, rec);
+        if (type === 'FUTSTK' || type === 'FUTIDX') {
+          if (expirySortKey > maxExpiryUtcMs) continue;
+          const rec: InstrumentRecord = {
+            token: String(item.token || ''),
+            symbol,
+            name: String(item.name || ''),
+            expiry: String(item.expiry || ''),
+            expirySortKey,
+            lotsize: Number.isFinite(lotsize) && lotsize > 0 ? lotsize : 1,
+            instrumenttype: type,
+            exch_seg: seg,
+            rawTickSizePaise: Number.isFinite(rawTickPaise) ? rawTickPaise : 0,
+            tickSize,
+            freezeQty: Number.isFinite(freezeQty) && freezeQty > 0 ? freezeQty : 0,
+            category: 'FUT',
+          };
+          indexed.push(rec);
+          nextByKey.set(`${seg}:${rec.token}`, rec);
+        } else if (type === 'OPTSTK' && expirySortKey <= maxOptExpiryUtcMs) {
+          const upperSym = symbol.toUpperCase();
+          const optType: 'CE' | 'PE' | null = upperSym.endsWith('CE')
+            ? 'CE'
+            : upperSym.endsWith('PE')
+              ? 'PE'
+              : null;
+          if (!optType) continue;
+          const rawStrike = Number(item.strike);
+          if (!Number.isFinite(rawStrike) || rawStrike <= 0) continue;
+          const optRec: OptionInstrumentRecord = {
+            token: String(item.token || ''),
+            symbol,
+            name: nameUpper,
+            expiry: String(item.expiry || ''),
+            expirySortKey,
+            strike: Math.round((rawStrike / 100) * 100) / 100,
+            optionType: optType,
+            lotsize: Number.isFinite(lotsize) && lotsize > 0 ? lotsize : 1,
+            tickSize,
+            freezeQty: Number.isFinite(freezeQty) && freezeQty > 0 ? freezeQty : 0,
+            exch_seg: seg,
+          };
+          nextOptions.push(optRec);
+          let arr = nextOptionsByName.get(nameUpper);
+          if (!arr) {
+            arr = [];
+            nextOptionsByName.set(nameUpper, arr);
+          }
+          arr.push(optRec);
+        }
       }
 
       this.entries = indexed;
       this.byKey = nextByKey;
+      this.optionsByName = nextOptionsByName;
+      this.optionsCount = nextOptions.length;
       this.usingFallback = false;
       this.lastRemoteFailAtMs = 0;
       const loadedAtIso = new Date().toISOString();
@@ -215,6 +274,7 @@ class ScripMasterStore {
         state: 'ready',
         totalRawCount: raw.length,
         indexedCount: indexed.length,
+        optionsCount: nextOptions.length,
         loadedAtIso,
         lastModifiedHeader,
         istDay: todayIst,
@@ -226,6 +286,11 @@ class ScripMasterStore {
         lastModifiedHeader,
         istDay: todayIst,
         entries: indexed,
+      });
+      this.saveOptionCacheToDisk({
+        loadedAtIso,
+        istDay: todayIst,
+        options: nextOptions,
       });
     } catch (err) {
       this.lastRemoteFailAtMs = Date.now();
@@ -306,6 +371,7 @@ class ScripMasterStore {
         state: 'ready',
         totalRawCount: Number(raw.totalRawCount || filtered.length),
         indexedCount: filtered.length,
+        optionsCount: this.optionsCount,
         loadedAtIso: raw.loadedAtIso ?? null,
         lastModifiedHeader: raw.lastModifiedHeader ?? null,
         istDay: raw.istDay ?? null,
@@ -314,6 +380,109 @@ class ScripMasterStore {
     } catch {
       // ignore corrupted cache file
     }
+    this.loadOptionCacheFromDisk();
+  }
+
+  private saveOptionCacheToDisk(payload: {
+    loadedAtIso: string;
+    istDay: string;
+    options: OptionInstrumentRecord[];
+  }): void {
+    try {
+      const dir = path.dirname(OPTION_CACHE_FILE);
+      fs.mkdirSync(dir, { recursive: true });
+      const tmp = `${OPTION_CACHE_FILE}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(payload), 'utf8');
+      fs.renameSync(tmp, OPTION_CACHE_FILE);
+    } catch {
+      // non-fatal
+    }
+  }
+
+  private loadOptionCacheFromDisk(): void {
+    try {
+      if (!fs.existsSync(OPTION_CACHE_FILE)) return;
+      const raw = JSON.parse(fs.readFileSync(OPTION_CACHE_FILE, 'utf8')) as {
+        options?: OptionInstrumentRecord[];
+      };
+      if (!Array.isArray(raw.options) || raw.options.length === 0) return;
+      const nextByName = new Map<string, OptionInstrumentRecord[]>();
+      let count = 0;
+      for (const opt of raw.options) {
+        if (!opt?.token || !opt?.name || (opt.optionType !== 'CE' && opt.optionType !== 'PE')) continue;
+        const key = opt.name.toUpperCase();
+        let arr = nextByName.get(key);
+        if (!arr) {
+          arr = [];
+          nextByName.set(key, arr);
+        }
+        arr.push(opt);
+        count++;
+      }
+      this.optionsByName = nextByName;
+      this.optionsCount = count;
+      this.status = { ...this.status, optionsCount: count };
+    } catch {
+      // ignore corrupt option cache
+    }
+  }
+
+  /**
+   * Finds the exact real Angel One NFO OPTSTK contract matching the underlying,
+   * expiry (or nearest non-expired expiry), optionType (CE/PE), and strikeMode.
+   */
+  findNearestOptionContract(params: {
+    name: string;
+    expiry?: string;
+    spot: number;
+    optionType: 'CE' | 'PE';
+    strikeMode: 'ATM' | 'ITM1' | 'OTM1';
+    todayIst?: string;
+  }): OptionInstrumentRecord | null {
+    const key = params.name.trim().toUpperCase();
+    const list = this.optionsByName.get(key);
+    if (!list || list.length === 0) return null;
+
+    const todayIst = params.todayIst ?? getCurrentIstDay();
+    const [ty, tm, td] = todayIst.split('-').map(Number);
+    const todayUtcMs = Date.UTC(ty, tm - 1, td);
+
+    const active = list.filter(
+      (o) => o.optionType === params.optionType && o.expirySortKey >= todayUtcMs,
+    );
+    if (active.length === 0) return null;
+
+    // Prefer exact requested futures expiry; otherwise pick the nearest non-expired expiry
+    const reqExpiry = (params.expiry || '').trim().toUpperCase();
+    let expirySlice = reqExpiry
+      ? active.filter((o) => o.expiry.toUpperCase() === reqExpiry)
+      : [];
+    if (expirySlice.length === 0) {
+      const minExp = Math.min(...active.map((o) => o.expirySortKey));
+      expirySlice = active.filter((o) => o.expirySortKey === minExp);
+    }
+
+    // Sort unique strikes ascending
+    const uniqueSorted = [...expirySlice].sort((a, b) => a.strike - b.strike);
+    if (uniqueSorted.length === 0) return null;
+
+    let atmIdx = 0;
+    let bestDiff = Infinity;
+    for (let i = 0; i < uniqueSorted.length; i++) {
+      const diff = Math.abs(uniqueSorted[i].strike - params.spot);
+      if (diff < bestDiff) {
+        bestDiff = diff;
+        atmIdx = i;
+      }
+    }
+
+    let targetIdx = atmIdx;
+    if (params.strikeMode === 'ITM1') {
+      targetIdx = params.optionType === 'CE' ? Math.max(0, atmIdx - 1) : Math.min(uniqueSorted.length - 1, atmIdx + 1);
+    } else if (params.strikeMode === 'OTM1') {
+      targetIdx = params.optionType === 'CE' ? Math.min(uniqueSorted.length - 1, atmIdx + 1) : Math.max(0, atmIdx - 1);
+    }
+    return uniqueSorted[targetIdx] ?? uniqueSorted[atmIdx];
   }
 
   private loadFallbackFromRadarIndex(todayIst: string): void {

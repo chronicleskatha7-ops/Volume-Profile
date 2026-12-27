@@ -1,10 +1,13 @@
-import { RefreshCw, CheckCircle2, AlertCircle } from 'lucide-react';
+import { RefreshCw, CheckCircle2, AlertCircle, Bell } from 'lucide-react';
 import type { HealthResponse } from '../types.ts';
 
 interface SetupPanelProps {
   health: HealthResponse | null;
   refreshing: boolean;
+  testingTelegram: boolean;
+  telegramMessage: { tone: 'ok' | 'error'; text: string } | null;
   onRefreshScripMaster: () => void;
+  onTestTelegram: () => void;
 }
 
 const REQUIRED_SECRETS = [
@@ -14,8 +17,24 @@ const REQUIRED_SECRETS = [
   { key: 'ANGEL_TOTP_SECRET', label: 'Base32 TOTP Secret' },
 ];
 
-export function SetupPanel({ health, refreshing, onRefreshScripMaster }: SetupPanelProps) {
+const TELEGRAM_SECRETS = [
+  { key: 'TELEGRAM_BOT_TOKEN', label: 'Bot token from @BotFather' },
+  { key: 'TELEGRAM_CHAT_ID', label: 'Numeric chat ID for alerts' },
+];
+
+export function SetupPanel({
+  health,
+  refreshing,
+  testingTelegram,
+  telegramMessage,
+  onRefreshScripMaster,
+  onTestTelegram,
+}: SetupPanelProps) {
   const missingSet = new Set(health?.angel.missingKeys || REQUIRED_SECRETS.map((s) => s.key));
+  const telegramMissingSet = new Set(
+    health?.telegram?.missingKeys || TELEGRAM_SECRETS.map((s) => s.key),
+  );
+  const telegramReady = Boolean(health?.telegram?.configured);
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
@@ -123,6 +142,70 @@ export function SetupPanel({ health, refreshing, onRefreshScripMaster }: SetupPa
           </div>
         )}
       </div>
+
+      <div className="bg-white border border-slate-200 rounded-lg p-5 space-y-4 lg:col-span-2">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div>
+            <h3 className="text-sm font-semibold text-slate-900">Server-Side Telegram Alert Credentials</h3>
+            <p className="text-xs text-slate-500 mt-1">
+              For security, add these two variables in your AI Studio <strong>Secrets</strong> panel instead of pasting tokens in the browser. Alerts fire automatically on Entry, Target 1 (SL moved to T1), and Final Exit.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onTestTelegram}
+            disabled={testingTelegram || !telegramReady}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-slate-900 text-white rounded-md hover:bg-slate-800 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Bell className="w-3.5 h-3.5" />
+            {testingTelegram ? 'Sending...' : 'Send Test Alert'}
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-x-8 divide-y md:divide-y-0 border-t border-slate-100">
+          {TELEGRAM_SECRETS.map((sec) => {
+            const isSet = health ? !telegramMissingSet.has(sec.key) : false;
+            return (
+              <div key={sec.key} className="py-3 flex items-center justify-between gap-3 md:border-b md:border-slate-100">
+                <div>
+                  <div className="font-mono text-xs font-medium text-slate-900">{sec.key}</div>
+                  <div className="text-xs text-slate-500">{sec.label}</div>
+                </div>
+                <div className="flex items-center gap-1.5 text-xs font-medium whitespace-nowrap">
+                  {isSet ? (
+                    <>
+                      <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+                      <span className="text-emerald-700">Configured</span>
+                    </>
+                  ) : (
+                    <>
+                      <AlertCircle className="w-4 h-4 text-amber-600" />
+                      <span className="text-amber-700">Missing</span>
+                    </>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+
+        {telegramMessage && (
+          <div
+            className={`text-xs rounded-md px-3 py-2 border ${
+              telegramMessage.tone === 'ok'
+                ? 'text-emerald-800 bg-emerald-50 border-emerald-200'
+                : 'text-red-700 bg-red-50 border-red-200'
+            }`}
+          >
+            {telegramMessage.text}
+          </div>
+        )}
+
+        <p className="text-xs text-slate-500">
+          To get them: message <strong>@BotFather</strong> → <code>/newbot</code> for <span className="font-mono">TELEGRAM_BOT_TOKEN</span>, message your new bot once, and get your numeric ID from <strong>@userinfobot</strong> for <span className="font-mono">TELEGRAM_CHAT_ID</span>. Then add both in AI Studio <strong>Secrets</strong> and restart the server.
+        </p>
+      </div>
     </div>
   );
 }
+

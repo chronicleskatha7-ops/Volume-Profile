@@ -16,6 +16,9 @@ import {
 import { computeNakedPocs } from './server/nakedPoc.ts';
 import { liveEngine } from './server/liveEngine.ts';
 import { radarEngine } from './server/radarEngine.ts';
+import { playbookEngine } from './server/playbookEngine.ts';
+import { paperEngine } from './server/paperEngine.ts';
+import { telegramNotifier } from './server/telegram.ts';
 import { profileStore } from './server/profileStore.ts';
 import { registerFirestoreRelay } from './server/firestoreRelay.ts';
 
@@ -73,6 +76,7 @@ app.use('/api', (req, res, next) => {
 app.get('/api/health', (_req, res) => {
   res.json({
     angel: angelClient.getStatus(),
+    telegram: telegramNotifier.getStatus(),
     scripMaster: scripMaster.getStatus(),
     cacheContracts: profileStore.countStoredContracts(),
     serverTimeIst: new Intl.DateTimeFormat('en-GB', {
@@ -687,6 +691,154 @@ app.post('/api/radar/hydrate', express.json({ limit: '2mb' }), (req, res) => {
   res.json(result);
 });
 
+// Actionable 30-day Zone Playbook endpoints
+app.get('/api/playbook/board', (_req, res) => {
+  try {
+    res.json(playbookEngine.getBoard(radarEngine.getSnapshot()));
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Unable to build Playbook board.',
+    });
+  }
+});
+
+app.post('/api/playbook/refresh', (req, res) => {
+  try {
+    const force = Boolean(req.body?.force);
+    playbookEngine.startScan(force);
+    res.json(playbookEngine.getBoard(radarEngine.getSnapshot()));
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Unable to refresh Playbook scan.',
+    });
+  }
+});
+
+// Continuous Playbook Level Study (Real Angel One OPTSTK quotes, T1/T2/SL, Telegram alerts) endpoints
+app.get('/api/paper/state', (_req, res) => {
+  try {
+    res.json(paperEngine.getState());
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Unable to load level study state.',
+    });
+  }
+});
+
+app.post('/api/paper/scan-now', async (_req, res) => {
+  try {
+    const board = playbookEngine.getBoard(radarEngine.getSnapshot());
+    res.json(await paperEngine.evaluate(board, true));
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Unable to run level study scan.',
+    });
+  }
+});
+
+app.post('/api/paper/manual-buy', async (req, res) => {
+  const token = String(req.body?.token || '').trim();
+  if (!TOKEN_RE.test(token)) {
+    res.status(400).json({ error: 'Invalid futures token.' });
+    return;
+  }
+  try {
+    const board = playbookEngine.getBoard(radarEngine.getSnapshot());
+    const result = await paperEngine.manualBuy(board, token);
+    if (!result.ok) {
+      res.status(400).json({ error: result.error || 'Could not open study signal.', state: result.state });
+      return;
+    }
+    res.json(result.state);
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Unable to execute paper buy.',
+    });
+  }
+});
+
+app.post('/api/paper/close', async (req, res) => {
+  const positionId = String(req.body?.positionId || '').trim();
+  if (!/^[a-f0-9-]{8,64}$/i.test(positionId)) {
+    res.status(400).json({ error: 'Invalid position ID.' });
+    return;
+  }
+  try {
+    const result = await paperEngine.closePosition(positionId);
+    if (!result.ok) {
+      res.status(404).json({ error: result.error || 'Position not found.', state: result.state });
+      return;
+    }
+    res.json(result.state);
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Unable to close position.',
+    });
+  }
+});
+
+app.post('/api/paper/close-all', async (_req, res) => {
+  try {
+    res.json(await paperEngine.closeAll());
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Unable to close all positions.',
+    });
+  }
+});
+
+app.post('/api/paper/clear', (_req, res) => {
+  res.json(paperEngine.clearAll());
+});
+
+app.post('/api/paper/test-telegram', async (_req, res) => {
+  try {
+    const statusBefore = telegramNotifier.getStatus();
+    if (!statusBefore.configured) {
+      res.status(400).json({
+        ok: false,
+        error: 'Add TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in AI Studio Secrets first.',
+        state: paperEngine.getState(),
+      });
+      return;
+    }
+    const nowIst = new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Asia/Kolkata',
+      dateStyle: 'medium',
+      timeStyle: 'medium',
+      hour12: false,
+    }).format(new Date());
+    const sent = await telegramNotifier.sendAlert(
+      `ProfileCheck Level Study Alert Test\nConnected successfully at ${nowIst} IST.\nAlerts enabled for: Entry, Target 1 (SL moved to T1), and Final Exit (T2 / T1 Trail SL / SL / EOD).`,
+    );
+    const state = paperEngine.getState();
+    if (!sent) {
+      res.status(502).json({
+        ok: false,
+        error: state.telegram.lastError || 'Telegram rejected the test message.',
+        state,
+      });
+      return;
+    }
+    res.json(state);
+  } catch (err) {
+    res.status(500).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'Unable to send Telegram test alert.',
+    });
+  }
+});
+
+// Continuous event-driven hook: evaluates Playbook Touching setups & open T1/T2/SL triggers directly on every live tick
+radarEngine.on('update', (snap) => {
+  try {
+    const board = playbookEngine.getBoard(snap);
+    paperEngine.onMarketUpdate(board);
+  } catch {
+    // non-fatal background evaluation
+  }
+});
+
 registerFirestoreRelay(app);
 
 async function startServer() {
@@ -742,22 +894,26 @@ async function startServer() {
       }
     });
 
-    // Warm cached Scrip Master & engines almost immediately without blocking port binding
+    // Warm cached Scrip Master, Playbook, Radar WebSocket, and EOD safety watchdog automatically on boot
     warmTimer = setTimeout(() => {
       scripMaster.ensureLoaded(false).catch((err) => {
         console.warn('[scripMaster] initial warm failed:', err instanceof Error ? err.message : err);
       });
+      playbookEngine.warmOnBoot();
       liveEngine.start();
     }, 100);
 
     radarTimer = setTimeout(() => {
       radarEngine.start();
+      paperEngine.startEodWatchdog(() => playbookEngine.getBoard(radarEngine.getSnapshot()));
     }, 250);
   });
 
   const shutdown = () => {
     if (warmTimer) clearTimeout(warmTimer);
     if (radarTimer) clearTimeout(radarTimer);
+    paperEngine.stopEodWatchdog();
+    paperEngine.flushPendingSave();
     radarEngine.stop();
     liveEngine.stop();
     server.close(() => {
