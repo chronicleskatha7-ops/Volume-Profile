@@ -9,6 +9,7 @@ const SCRIP_CACHE_FILE = path.join(process.cwd(), 'data', 'store', 'scrip-master
 const OPTION_CACHE_FILE = path.join(process.cwd(), 'data', 'store', 'option-master-cache.json');
 const RADAR_INDEX_FILE = path.join(process.cwd(), 'data', 'store', 'radar-index.json');
 const REMOTE_RETRY_COOLDOWN_MS = 10 * 60_000;
+const INCLUDE_INDEX_SYMBOLS = new Set(['NIFTY', 'BANKNIFTY']);
 
 export interface RawScripEntry {
   token: string;
@@ -230,7 +231,10 @@ class ScripMasterStore {
           };
           indexed.push(rec);
           nextByKey.set(`${seg}:${rec.token}`, rec);
-        } else if (type === 'OPTSTK' && expirySortKey <= maxOptExpiryUtcMs) {
+        } else if (
+          (type === 'OPTSTK' || (type === 'OPTIDX' && INCLUDE_INDEX_SYMBOLS.has(nameUpper))) &&
+          expirySortKey <= maxOptExpiryUtcMs
+        ) {
           const upperSym = symbol.toUpperCase();
           const optType: 'CE' | 'PE' | null = upperSym.endsWith('CE')
             ? 'CE'
@@ -605,17 +609,20 @@ class ScripMasterStore {
 
     for (let i = 0; i < this.entries.length; i++) {
       const r = this.entries[i];
+      const key = r.name.trim().toUpperCase();
+      const isAllowedType =
+        r.instrumenttype === 'FUTSTK' ||
+        (r.instrumenttype === 'FUTIDX' && INCLUDE_INDEX_SYMBOLS.has(key));
       if (
         r.exch_seg !== targetExch ||
         r.category !== 'FUT' ||
-        r.instrumenttype !== 'FUTSTK' ||
+        !isAllowedType ||
         r.expirySortKey < todayUtcMs ||
         r.expirySortKey > maxExpiryUtcMs
       ) {
         continue;
       }
 
-      const key = r.name.trim().toUpperCase();
       if (!key || key.includes('NSETEST') || r.symbol.toUpperCase().includes('NSETEST')) continue;
       const existing = byName.get(key);
       if (!existing || r.expirySortKey < existing.expirySortKey) {

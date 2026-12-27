@@ -315,7 +315,7 @@ export function RadarDashboard({
       {/* Compact live telemetry & status strip */}
       <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs font-mono tabular-nums text-slate-600">
         <span className="font-semibold text-slate-900">
-          {progress?.indexedCount ?? 0}/{progress?.universeCount ?? 0} FUTSTK indexed
+          {progress?.indexedCount ?? 0}/{progress?.universeCount ?? 0} futures indexed
         </span>
         {radar?.expectedPrevDay && (
           <>

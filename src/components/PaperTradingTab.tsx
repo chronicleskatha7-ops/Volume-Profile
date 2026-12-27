@@ -391,14 +391,14 @@ export function PaperTradingTab({
         <div className="space-y-1">
           <h1 className="text-xl font-bold tracking-tight text-slate-900">Level Study</h1>
           <p className="text-xs sm:text-sm text-slate-500">
-            Continuous real Angel One OPTSTK tracker — Playbook SL/T1/T2, moves SL to T1 to let winners run.
+            Continuous real Angel One options tracker (stocks + NIFTY/BANKNIFTY) — Playbook SL/T1/T2, moves SL to T1 to let winners run.
           </p>
           {paper && (
             <div className="pt-1 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-600 tabular-nums">
               <span className={paper.marketOpen ? 'text-emerald-700 font-medium' : 'text-slate-600 font-medium'}>
                 {paper.marketOpen ? 'Continuous Live' : 'Waiting 09:15 IST'}
               </span>
-              <span>OPTSTK: {paper.optionsCatalogCount.toLocaleString('en-IN')} contracts</span>
+              <span>Options: {paper.optionsCatalogCount.toLocaleString('en-IN')} contracts</span>
               <span
                 className={
                   paper.angelQuoteStatus === 'UNAVAILABLE'
@@ -606,7 +606,7 @@ export function PaperTradingTab({
             <div className="px-6 py-12 text-center space-y-1.5">
               <p className="text-sm font-medium text-slate-900">No open study positions right now</p>
               <p className="text-xs text-slate-500 max-w-md mx-auto">
-                During NSE hours (09:15–15:20 IST), every Touching Watch Long (CE) and Watch Short (PE) Playbook setup opens automatically on real Angel One OPTSTK Ask quotes (spread ≤ 5%). You can also trigger one directly from the Playbook tab.
+                During NSE hours (09:15–15:20 IST), every Touching Watch Long (CE) and Watch Short (PE) Playbook setup opens automatically on real Angel One Ask quotes (spread ≤ 5%). You can also trigger one directly from the Playbook tab.
               </p>
             </div>
           ) : (

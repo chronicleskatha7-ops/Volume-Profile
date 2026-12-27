@@ -554,7 +554,7 @@ export default function App() {
         expiry: matchRow.expiry,
         expirySortKey: 0,
         lotsize: 1,
-        instrumenttype: 'FUTSTK',
+        instrumenttype: matchRow.name.toUpperCase() === 'NIFTY' || matchRow.name.toUpperCase() === 'BANKNIFTY' ? 'FUTIDX' : 'FUTSTK',
         exch_seg: matchRow.exch_seg,
         rawTickSizePaise: 5,
         tickSize: 0.05,
