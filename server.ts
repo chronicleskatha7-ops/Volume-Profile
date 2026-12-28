@@ -17,6 +17,7 @@ import { computeNakedPocs } from './server/nakedPoc.ts';
 import { liveEngine } from './server/liveEngine.ts';
 import { radarEngine } from './server/radarEngine.ts';
 import { playbookEngine } from './server/playbookEngine.ts';
+import { cvdDivergenceEngine } from './server/cvdDivergenceEngine.ts';
 import { paperEngine } from './server/paperEngine.ts';
 import { telegramNotifier } from './server/telegram.ts';
 import { profileStore } from './server/profileStore.ts';
@@ -714,91 +715,92 @@ app.post('/api/playbook/refresh', (req, res) => {
   }
 });
 
-// Continuous Playbook Level Study (Real Angel One OPTSTK quotes, T1/T2/SL, Telegram alerts) endpoints
+// 5-minute CVD Price Divergence Scanner (Absorption & Exhaustion across all 220 futures)
+app.get('/api/cvd/divergences', (req, res) => {
+  try {
+    const polarityRaw = String(req.query.polarity || 'close_prev').trim();
+    const polarity = polarityRaw === 'open_close' ? 'open_close' : 'close_prev';
+
+    const minBarsRaw = Number(req.query.minBars ?? 6);
+    const minBars: 3 | 6 | 9 = minBarsRaw === 3 ? 3 : minBarsRaw === 9 ? 9 : 6;
+
+    const modeRaw = String(req.query.mode || 'auto').trim();
+    const mode = modeRaw === 'today' || modeRaw === 'latest' ? modeRaw : 'auto';
+
+    res.json(cvdDivergenceEngine.getDivergences({ polarity, minBars, mode }));
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Unable to compute 5m CVD divergences.',
+    });
+  }
+});
+
+// Automated 3-filter Paper Trading endpoints (VP Bias + 9:20 Breakout w/ 30d RVOL + Session CVD Extreme)
 app.get('/api/paper/state', (_req, res) => {
   try {
     res.json(paperEngine.getState());
   } catch (err) {
     res.status(500).json({
-      error: err instanceof Error ? err.message : 'Unable to load level study state.',
+      error: err instanceof Error ? err.message : 'Unable to read paper trading state.',
     });
   }
 });
 
-app.post('/api/paper/scan-now', async (_req, res) => {
+app.post('/api/paper/toggle', (req, res) => {
   try {
-    const board = playbookEngine.getBoard(radarEngine.getSnapshot());
-    res.json(await paperEngine.evaluate(board, true));
+    const enabled = Boolean(req.body?.enabled);
+    res.json(paperEngine.setEnabled(enabled));
   } catch (err) {
     res.status(500).json({
-      error: err instanceof Error ? err.message : 'Unable to run level study scan.',
+      error: err instanceof Error ? err.message : 'Unable to update paper trading state.',
     });
   }
 });
 
-app.post('/api/paper/manual-buy', async (req, res) => {
-  const token = String(req.body?.token || '').trim();
-  if (!TOKEN_RE.test(token)) {
-    res.status(400).json({ error: 'Invalid futures token.' });
-    return;
-  }
+app.post('/api/paper/close', (req, res) => {
   try {
-    const board = playbookEngine.getBoard(radarEngine.getSnapshot());
-    const result = await paperEngine.manualBuy(board, token);
-    if (!result.ok) {
-      res.status(400).json({ error: result.error || 'Could not open study signal.', state: result.state });
+    const id = String(req.body?.id || '').trim();
+    if (!id) {
+      res.status(400).json({ error: 'Missing trade id.' });
       return;
     }
-    res.json(result.state);
+    res.json(paperEngine.closeTradeManual(id));
   } catch (err) {
     res.status(500).json({
-      error: err instanceof Error ? err.message : 'Unable to execute paper buy.',
+      error: err instanceof Error ? err.message : 'Unable to close paper trade.',
     });
   }
 });
 
-app.post('/api/paper/close', async (req, res) => {
-  const positionId = String(req.body?.positionId || '').trim();
-  if (!/^[a-f0-9-]{8,64}$/i.test(positionId)) {
-    res.status(400).json({ error: 'Invalid position ID.' });
-    return;
-  }
+app.post('/api/paper/reset-today', (_req, res) => {
   try {
-    const result = await paperEngine.closePosition(positionId);
-    if (!result.ok) {
-      res.status(404).json({ error: result.error || 'Position not found.', state: result.state });
-      return;
-    }
-    res.json(result.state);
+    res.json(paperEngine.resetToday());
   } catch (err) {
     res.status(500).json({
-      error: err instanceof Error ? err.message : 'Unable to close position.',
+      error: err instanceof Error ? err.message : 'Unable to reset today paper trades.',
     });
   }
 });
 
-app.post('/api/paper/close-all', async (_req, res) => {
+app.post('/api/paper/replay-latest', (_req, res) => {
   try {
-    res.json(await paperEngine.closeAll());
+    res.json(paperEngine.runLatestSessionReplay());
   } catch (err) {
     res.status(500).json({
-      error: err instanceof Error ? err.message : 'Unable to close all positions.',
+      error: err instanceof Error ? err.message : 'Unable to run latest session replay.',
     });
   }
 });
 
-app.post('/api/paper/clear', (_req, res) => {
-  res.json(paperEngine.clearAll());
-});
-
-app.post('/api/paper/test-telegram', async (_req, res) => {
+// Standalone Telegram test endpoint for Setup tab
+app.post('/api/telegram/test', async (_req, res) => {
   try {
     const statusBefore = telegramNotifier.getStatus();
     if (!statusBefore.configured) {
       res.status(400).json({
         ok: false,
         error: 'Add TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in AI Studio Secrets first.',
-        state: paperEngine.getState(),
+        telegram: statusBefore,
       });
       return;
     }
@@ -809,33 +811,23 @@ app.post('/api/paper/test-telegram', async (_req, res) => {
       hour12: false,
     }).format(new Date());
     const sent = await telegramNotifier.sendAlert(
-      `ProfileCheck Level Study Alert Test\nConnected successfully at ${nowIst} IST.\nAlerts enabled for: Entry, Target 1 (SL moved to T1), and Final Exit (T2 / T1 Trail SL / SL / EOD).`,
+      `ProfileCheck Telegram Alert Test\nConnected successfully at ${nowIst} IST.`,
     );
-    const state = paperEngine.getState();
+    const telegram = telegramNotifier.getStatus();
     if (!sent) {
       res.status(502).json({
         ok: false,
-        error: state.telegram.lastError || 'Telegram rejected the test message.',
-        state,
+        error: telegram.lastError || 'Telegram rejected the test message.',
+        telegram,
       });
       return;
     }
-    res.json(state);
+    res.json({ ok: true, telegram });
   } catch (err) {
     res.status(500).json({
       ok: false,
       error: err instanceof Error ? err.message : 'Unable to send Telegram test alert.',
     });
-  }
-});
-
-// Continuous event-driven hook: evaluates Playbook Touching setups & open T1/T2/SL triggers directly on every live tick
-radarEngine.on('update', (snap) => {
-  try {
-    const board = playbookEngine.getBoard(snap);
-    paperEngine.onMarketUpdate(board);
-  } catch {
-    // non-fatal background evaluation
   }
 });
 
@@ -905,15 +897,16 @@ async function startServer() {
 
     radarTimer = setTimeout(() => {
       radarEngine.start();
-      paperEngine.startEodWatchdog(() => playbookEngine.getBoard(radarEngine.getSnapshot()));
+      cvdDivergenceEngine.start();
+      paperEngine.start();
     }, 250);
   });
 
   const shutdown = () => {
     if (warmTimer) clearTimeout(warmTimer);
     if (radarTimer) clearTimeout(radarTimer);
-    paperEngine.stopEodWatchdog();
-    paperEngine.flushPendingSave();
+    paperEngine.stop();
+    cvdDivergenceEngine.stop();
     radarEngine.stop();
     liveEngine.stop();
     server.close(() => {

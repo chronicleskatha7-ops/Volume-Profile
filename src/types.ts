@@ -588,149 +588,6 @@ export interface PlaybookBoardResponse {
   items: PlaybookRow[];
 }
 
-export type PaperOptionType = 'CE' | 'PE';
-export type PaperPricingSource = 'ANGEL1_DEPTH' | 'ANGEL1_LTP' | 'ANGEL1_CLOSE';
-export type PaperExitReason =
-  | 'TARGET_2'
-  | 'TARGET_1'
-  | 'TARGET_1_SL'
-  | 'UNDERLYING_SL'
-  | 'EOD_SQUAREOFF'
-  | 'MANUAL';
-
-export interface PaperPosition {
-  id: string;
-  token: string;
-  optionToken: string;
-  exch_seg: string;
-  symbol: string;
-  name: string;
-  optionSymbol: string;
-  optionType: PaperOptionType;
-  strike: number;
-  expiry: string;
-  lotSize: number;
-  qty: number;
-  levelLabel: string;
-  levelKind: string;
-  levelPrice: number;
-  playbookRR: number | null;
-  openedAtIso: string;
-  openedAtIst: string;
-  openedIstDay: string;
-  entryUnderlying: number;
-  currentUnderlying: number;
-  initialUnderlyingSl: number;
-  underlyingSl: number;
-  target1Price: number;
-  target1Label: string | null;
-  target2Price: number | null;
-  target2Label: string | null;
-  t1Hit: boolean;
-  t1HitAtIst: string | null;
-  t1OptionPrice: number | null;
-  slMovedToT1: boolean;
-  entryOptionPrice: number;
-  currentOptionPrice: number;
-  bestBid: number;
-  bestAsk: number;
-  spreadPct: number | null;
-  optionVolume: number;
-  openInterest: number;
-  impliedVolatility: number | null;
-  delta: number | null;
-  thetaPerDay: number | null;
-  buyCostRs: number;
-  entryChargesRs: number;
-  unrealizedGrossRs: number;
-  unrealizedNetRs: number;
-  unrealizedPct: number;
-  pricingSource: PaperPricingSource;
-}
-
-export interface PaperClosedTrade {
-  id: string;
-  token: string;
-  optionToken: string;
-  exch_seg: string;
-  name: string;
-  optionSymbol: string;
-  optionType: PaperOptionType;
-  strike: number;
-  expiry: string;
-  qty: number;
-  levelLabel: string;
-  levelKind: string;
-  playbookRR: number | null;
-  openedAtIst: string;
-  closedAtIst: string;
-  openedIstDay: string;
-  closedIstDay: string;
-  holdMinutes: number;
-  entryUnderlying: number;
-  exitUnderlying: number;
-  underlyingMovePct: number;
-  initialUnderlyingSl: number;
-  underlyingSl: number;
-  target1Price: number;
-  target2Price: number | null;
-  t1Hit: boolean;
-  t1HitAtIst: string | null;
-  t1OptionPrice: number | null;
-  slMovedToT1: boolean;
-  entryOptionPrice: number;
-  exitOptionPrice: number;
-  grossPnlRs: number;
-  chargesRs: number;
-  netPnlRs: number;
-  netPnlPct: number;
-  exitReason: PaperExitReason;
-  exitReasonLabel: string;
-  pricingSource: PaperPricingSource;
-}
-
-export interface PaperLevelSummary {
-  levelKind: string;
-  trades: number;
-  t1Hits: number;
-  t2Hits: number;
-  t1TrailExits: number;
-  slHits: number;
-  eodExits: number;
-  t1HitRatePct: number;
-  winRatePct: number;
-  avgNetPct: number;
-  totalNetRs: number;
-}
-
-export interface PaperLogEntry {
-  id: string;
-  timeIst: string;
-  istDay: string;
-  kind: 'ENTRY' | 'T1' | 'EXIT' | 'SKIP' | 'SYSTEM';
-  symbol?: string;
-  message: string;
-}
-
-export interface PaperStats {
-  openCount: number;
-  closedCount: number;
-  t1HitsTotal: number;
-  t2HitsTotal: number;
-  t1TrailCount: number;
-  slHitsTotal: number;
-  eodCount: number;
-  wins: number;
-  losses: number;
-  t1HitRatePct: number;
-  winRatePct: number;
-  totalGrossRs: number;
-  totalChargesRs: number;
-  totalNetRs: number;
-  avgNetPct: number;
-  profitFactor: number | null;
-}
-
 export interface TelegramStatus {
   configured: boolean;
   missingKeys: string[];
@@ -738,19 +595,216 @@ export interface TelegramStatus {
   lastError: string | null;
 }
 
+export type CvdDivergenceType = 'ABSORPTION' | 'EXHAUSTION';
+export type CvdDivergenceSide = 'BULLISH' | 'BEARISH';
+export type CvdDivergencePolarity = 'close_prev' | 'open_close';
+export type CvdDivergenceMode = 'auto' | 'today' | 'latest';
+
+export interface CvdDivergenceZoneContext {
+  label: string;
+  kind: PlaybookKeyKind;
+  price: number;
+  distancePct: number;
+  absDistancePct: number;
+  bucket: PlaybookBucket;
+  atZone: boolean;
+}
+
+export interface CvdDivergenceSparklinePoint {
+  timeIst: string;
+  price: number;
+  cvd: number;
+}
+
+export interface CvdDivergenceRow {
+  exch_seg: string;
+  token: string;
+  symbol: string;
+  name: string;
+  expiry: string;
+  sessionDate: string;
+  type: CvdDivergenceType;
+  side: CvdDivergenceSide;
+  formedTimeIst: string;
+  swing1TimeIst: string;
+  divergenceBars: number;
+  divergenceMinutes: number;
+  barsAgo: number;
+  latestBarTimeIst: string;
+  swing1Price: number;
+  swing2Price: number;
+  swing1Cvd: number;
+  swing2Cvd: number;
+  priceDiffPct: number;
+  cvdDiffLots: number;
+  cvdSessionRangeLots: number;
+  cvdMovePctOfRange: number;
+  invalidationPrice: number;
+  spotPrice: number;
+  distanceToInvalidationPct: number;
+  moveFromPrevClosePct: number;
+  isLiveTick: boolean;
+  lastTickIst: string | null;
+  zone: CvdDivergenceZoneContext | null;
+  sparkline: CvdDivergenceSparklinePoint[];
+  swing1Idx: number;
+  swing2Idx: number;
+}
+
+export interface CvdDivergenceResponse {
+  istDay: string;
+  istTime: string;
+  timeframe: 5;
+  polarity: CvdDivergencePolarity;
+  minBars: 3 | 6 | 9;
+  sessionMode: 'today' | 'latest';
+  hasTodayData: boolean;
+  sessionDateUsed: string | null;
+  liveTrackedTokens: number;
+  totalUniverse: number;
+  totalScanned: number;
+  marketOpen: boolean;
+  wsState: WsConnectionState;
+  counts: {
+    total: number;
+    absorption: number;
+    exhaustion: number;
+    bullish: number;
+    bearish: number;
+    bullishAbsorption: number;
+    bearishAbsorption: number;
+    bullishExhaustion: number;
+    bearishExhaustion: number;
+    atZone: number;
+  };
+  items: CvdDivergenceRow[];
+  updatedAtIso: string;
+}
+
+export type PaperSide = 'BUY' | 'SELL';
+export type PaperTradeStatus = 'OPEN' | 'CLOSED';
+export type PaperTradePhase = 'INITIAL' | 'T1_HIT_TRAILING' | 'CLOSED';
+export type PaperExitReason = 'INITIAL_SL' | 'TRAIL_SL_AT_T1' | 'TARGET_2' | 'EOD_SQUAREOFF' | 'MANUAL_CLOSE';
+
+export interface PaperVpLevelSnapshot {
+  date: string;
+  poc: number;
+  vah: number;
+  val: number;
+}
+
+export interface PaperTrade {
+  id: string;
+  dayDate: string;
+  exch_seg: string;
+  token: string;
+  symbol: string;
+  name: string;
+  expiry: string;
+  side: PaperSide;
+  status: PaperTradeStatus;
+  phase: PaperTradePhase;
+  openedTimeIst: string;
+  openedBarTimeIst: string;
+  entryPrice: number;
+  initialSl: number;
+  currentSl: number;
+  target1: number;
+  target2: number;
+  riskPerShare: number;
+  riskBudgetRs: number;
+  qty: number;
+  opening920High: number;
+  opening920Low: number;
+  rvol5m: number;
+  rvolSource?: 'SLOT_30D' | 'TODAY_AVG';
+  slotAvgVolLots: number;
+  barVolLots: number;
+  cvdAtEntry: number;
+  cvdPriorExtreme: number;
+  cvdBarDelta: number;
+  vpToday: PaperVpLevelSnapshot;
+  vpPrev1: PaperVpLevelSnapshot;
+  vpPrev2: PaperVpLevelSnapshot;
+  lastPrice: number;
+  unrealizedPnlRs: number;
+  unrealizedR: number;
+  t1HitTimeIst: string | null;
+  exitTimeIst: string | null;
+  exitPrice: number | null;
+  exitReason: PaperExitReason | null;
+  realizedPnlRs: number | null;
+  realizedR: number | null;
+  simulated?: boolean;
+}
+
+export interface PaperWatchRow {
+  exch_seg: string;
+  token: string;
+  symbol: string;
+  name: string;
+  bias: PaperSide | null;
+  score: number;
+  vpAligned: boolean;
+  breakoutAligned: boolean;
+  rvolAligned: boolean;
+  cvdAligned: boolean;
+  rvol5m: number | null;
+  spotPrice: number;
+  opening920High: number | null;
+  opening920Low: number | null;
+  lastBarTimeIst: string | null;
+  cvdClose: number;
+  reason: string;
+  hasTradeToday: boolean;
+}
+
+export interface PaperSummary {
+  totalTrades: number;
+  openCount: number;
+  t1TrailingCount: number;
+  closedCount: number;
+  wins: number;
+  losses: number;
+  winRatePct: number;
+  realizedPnlRs: number;
+  unrealizedPnlRs: number;
+  netPnlRs: number;
+  netR: number;
+}
+
+export interface PaperReplayResponse {
+  sessionDate: string;
+  totalScanned: number;
+  summary: PaperSummary;
+  trades: PaperTrade[];
+  generatedAtIso: string;
+}
+
 export interface PaperStateResponse {
   istDay: string;
   istTime: string;
   marketOpen: boolean;
-  optionsCatalogCount: number;
-  angelQuoteStatus: 'OK' | 'UNAVAILABLE' | 'IDLE';
-  lastQuoteError: string | null;
+  enabled: boolean;
+  baselineReady: boolean;
+  baselineCount: number;
   lastEvalIst: string | null;
-  eventsProcessed: number;
-  telegram: TelegramStatus;
-  stats: PaperStats;
-  levelBreakdown: PaperLevelSummary[];
-  positions: PaperPosition[];
-  trades: PaperClosedTrade[];
-  logs: PaperLogEntry[];
+  rules: {
+    vpRule: string;
+    openingRange: string;
+    rvolMin: number;
+    cvdRule: string;
+    riskPerTradeRs: number;
+    rrTarget1: number;
+    rrTarget2: number;
+    entryWindowIst: string;
+    eodSquareOffIst: string;
+  };
+  summary: PaperSummary;
+  openTrades: PaperTrade[];
+  closedTrades: PaperTrade[];
+  historyTrades: PaperTrade[];
+  watchlist: PaperWatchRow[];
+  updatedAtIso: string;
 }
+

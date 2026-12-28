@@ -12,7 +12,6 @@ interface PlaybookTabProps {
   loading: boolean;
   onRefresh: (force: boolean) => void;
   onOpenChart: (exchange: string, token: string) => void;
-  onPaperBuy?: (token: string) => void;
 }
 
 type RangeFilter = 'TOUCHING' | 'PREPARING' | 'ALL';
@@ -141,11 +140,9 @@ function ThirtyDayMapBar({ row }: { row: PlaybookRow }) {
 function PrepPanel({
   row,
   onOpenChart,
-  onPaperBuy,
 }: {
   row: PlaybookRow;
   onOpenChart: (exchange: string, token: string) => void;
-  onPaperBuy?: (token: string) => void;
 }) {
   const { activeLevel, plan } = row;
   const rvolNote =
@@ -205,19 +202,6 @@ function PrepPanel({
         </div>
 
         <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 shrink-0">
-          {onPaperBuy && (plan.actionCode === 'WATCH_LONG' || plan.actionCode === 'WATCH_SHORT') && (
-            <button
-              type="button"
-              onClick={() => onPaperBuy(row.token)}
-              className={`px-3.5 py-2 text-xs font-semibold border rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                plan.actionCode === 'WATCH_LONG'
-                  ? 'border-emerald-300 text-emerald-800 hover:bg-emerald-50'
-                  : 'border-red-300 text-red-800 hover:bg-red-50'
-              }`}
-            >
-              Paper Buy {plan.actionCode === 'WATCH_LONG' ? 'CE' : 'PE'}
-            </button>
-          )}
           <button
             type="button"
             onClick={() => onOpenChart(row.exch_seg, row.token)}
@@ -381,7 +365,7 @@ function PrepPanel({
   );
 }
 
-export function PlaybookTab({ board, loading, onRefresh, onOpenChart, onPaperBuy }: PlaybookTabProps) {
+export function PlaybookTab({ board, loading, onRefresh, onOpenChart }: PlaybookTabProps) {
   const [rangeFilter, setRangeFilter] = useState<RangeFilter>('PREPARING');
   const [zoneFilter, setZoneFilter] = useState<ZoneFilter>('ALL');
   const [query, setQuery] = useState('');
@@ -765,7 +749,7 @@ export function PlaybookTab({ board, loading, onRefresh, onOpenChart, onPaperBuy
           {/* Right Prep Card */}
           <div className="lg:col-span-5">
             {selectedRow && (
-              <PrepPanel row={selectedRow} onOpenChart={onOpenChart} onPaperBuy={onPaperBuy} />
+              <PrepPanel row={selectedRow} onOpenChart={onOpenChart} />
             )}
           </div>
         </div>

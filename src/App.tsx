@@ -11,11 +11,16 @@ import { SetupPanel } from './components/SetupPanel.tsx';
 import { RadarDashboard } from './components/RadarDashboard.tsx';
 import { TradingChartTab } from './components/TradingChartTab.tsx';
 import { PlaybookTab } from './components/PlaybookTab.tsx';
+import { CvdDivergenceTab } from './components/CvdDivergenceTab.tsx';
 import { PaperTradingTab } from './components/PaperTradingTab.tsx';
 import type {
+  CvdDivergenceMode,
+  CvdDivergencePolarity,
+  CvdDivergenceResponse,
   HealthResponse,
   InstrumentRecord,
   LiveEngineSnapshot,
+  PaperReplayResponse,
   PaperStateResponse,
   PlaybookBoardResponse,
   RadarCloudStatus,
@@ -23,7 +28,7 @@ import type {
   RadarStoredEntry,
 } from './types.ts';
 
-type ActiveTab = 'radar' | 'playbook' | 'paper' | 'chart' | 'setup';
+type ActiveTab = 'radar' | 'playbook' | 'cvd' | 'paper' | 'chart' | 'setup';
 
 function todayIstIso(): string {
   return new Intl.DateTimeFormat('en-CA', {
@@ -52,9 +57,15 @@ export default function App() {
   const [syncError, setSyncError] = useState<string | null>(null);
   const [playbookBoard, setPlaybookBoard] = useState<PlaybookBoardResponse | null>(null);
   const [playbookLoading, setPlaybookLoading] = useState(false);
+  const [cvdData, setCvdData] = useState<CvdDivergenceResponse | null>(null);
+  const [cvdLoading, setCvdLoading] = useState(false);
+  const [cvdPolarity, setCvdPolarity] = useState<CvdDivergencePolarity>('close_prev');
+  const [cvdMinBars, setCvdMinBars] = useState<3 | 6 | 9>(6);
+  const [cvdMode, setCvdMode] = useState<CvdDivergenceMode>('auto');
   const [paperState, setPaperState] = useState<PaperStateResponse | null>(null);
   const [paperLoading, setPaperLoading] = useState(false);
-  const [paperError, setPaperError] = useState<string | null>(null);
+  const [paperReplay, setPaperReplay] = useState<PaperReplayResponse | null>(null);
+  const [paperReplaying, setPaperReplaying] = useState(false);
   const [testingTelegram, setTestingTelegram] = useState(false);
   const [telegramSetupMsg, setTelegramSetupMsg] = useState<{ tone: 'ok' | 'error'; text: string } | null>(null);
 
@@ -499,8 +510,8 @@ export default function App() {
     setTestingTelegram(true);
     setTelegramSetupMsg(null);
     try {
-      const res = await fetch('/api/paper/test-telegram', { method: 'POST' });
-      const payload = (await res.json()) as PaperStateResponse & { error?: string };
+      const res = await fetch('/api/telegram/test', { method: 'POST' });
+      const payload = (await res.json()) as { ok?: boolean; error?: string };
       if (!res.ok) {
         setTelegramSetupMsg({
           tone: 'error',
@@ -508,7 +519,6 @@ export default function App() {
         });
         return;
       }
-      setPaperState(payload);
       await fetchHealth();
       setTelegramSetupMsg({
         tone: 'ok',
@@ -624,15 +634,87 @@ export default function App() {
     return () => clearInterval(timer);
   }, [tab, playbookBoard?.state, fetchPlaybookBoard]);
 
+  const fetchCvdDivergences = useCallback(async (opts?: {
+    polarity?: CvdDivergencePolarity;
+    minBars?: 3 | 6 | 9;
+    mode?: CvdDivergenceMode;
+  }) => {
+    setCvdLoading(true);
+    try {
+      const p = opts?.polarity ?? cvdPolarity;
+      const b = opts?.minBars ?? cvdMinBars;
+      const m = opts?.mode ?? cvdMode;
+      const res = await fetch(
+        `/api/cvd/divergences?polarity=${encodeURIComponent(p)}&minBars=${b}&mode=${encodeURIComponent(m)}`,
+        { cache: 'no-store' },
+      );
+      if (res.ok) {
+        const payload = (await res.json()) as CvdDivergenceResponse;
+        setCvdData(payload);
+      }
+    } catch {
+      // keep previous data visible
+    } finally {
+      setCvdLoading(false);
+    }
+  }, [cvdPolarity, cvdMinBars, cvdMode]);
+
+  useEffect(() => {
+    if (tab !== 'cvd') return;
+    void fetchCvdDivergences();
+    const timer = setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void fetchCvdDivergences();
+      }
+    }, 4_000);
+    return () => clearInterval(timer);
+  }, [tab, fetchCvdDivergences]);
+
   const fetchPaperState = useCallback(async () => {
+    setPaperLoading(true);
     try {
       const res = await fetch('/api/paper/state', { cache: 'no-store' });
       if (res.ok) {
         setPaperState((await res.json()) as PaperStateResponse);
-        setPaperError(null);
       }
     } catch {
-      // keep previous snapshot
+      // keep prior state visible
+    } finally {
+      setPaperLoading(false);
+    }
+  }, []);
+
+  const handleTogglePaper = useCallback(async (enabled: boolean) => {
+    const res = await fetch('/api/paper/toggle', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled }),
+    });
+    if (res.ok) {
+      setPaperState((await res.json()) as PaperStateResponse);
+    }
+  }, []);
+
+  const handleClosePaperTrade = useCallback(async (id: string) => {
+    const res = await fetch('/api/paper/close', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id }),
+    });
+    if (res.ok) {
+      setPaperState((await res.json()) as PaperStateResponse);
+    }
+  }, []);
+
+  const handleRunPaperReplay = useCallback(async () => {
+    setPaperReplaying(true);
+    try {
+      const res = await fetch('/api/paper/replay-latest', { method: 'POST' });
+      if (res.ok) {
+        setPaperReplay((await res.json()) as PaperReplayResponse);
+      }
+    } finally {
+      setPaperReplaying(false);
     }
   }, []);
 
@@ -647,36 +729,6 @@ export default function App() {
     return () => clearInterval(timer);
   }, [tab, fetchPaperState]);
 
-  const callPaperPost = useCallback(async (path: string, body?: unknown) => {
-    setPaperLoading(true);
-    setPaperError(null);
-    try {
-      const res = await fetch(path, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: body !== undefined ? JSON.stringify(body) : undefined,
-      });
-      const payload = (await res.json()) as PaperStateResponse & { error?: string; state?: PaperStateResponse };
-      if (!res.ok) {
-        if (payload.state) setPaperState(payload.state);
-        setPaperError(payload.error || 'Paper trading action failed.');
-        return false;
-      }
-      setPaperState(payload);
-      return true;
-    } catch (err) {
-      setPaperError(err instanceof Error ? err.message : 'Network error updating paper account.');
-      return false;
-    } finally {
-      setPaperLoading(false);
-    }
-  }, []);
-
-  const handlePaperBuyFromPlaybook = useCallback(async (token: string) => {
-    setTab('paper');
-    await callPaperPost('/api/paper/manual-buy', { token });
-  }, [callPaperPost]);
-
   const handlePrimaryAction = () => {
     if (tab === 'radar') {
       const st = radarSnapshot?.progress.state;
@@ -689,8 +741,10 @@ export default function App() {
       }
     } else if (tab === 'playbook') {
       void fetchPlaybookBoard(false);
+    } else if (tab === 'cvd') {
+      void fetchCvdDivergences();
     } else if (tab === 'paper') {
-      void callPaperPost('/api/paper/scan-now');
+      void fetchPaperState();
     } else if (tab === 'chart') {
       triggerBackendSyncNow();
     } else {
@@ -717,6 +771,7 @@ export default function App() {
             {[
               { id: 'radar' as const, label: 'Radar' },
               { id: 'playbook' as const, label: 'Playbook' },
+              { id: 'cvd' as const, label: 'CVD' },
               { id: 'paper' as const, label: 'Paper' },
               { id: 'chart' as const, label: 'Chart' },
               { id: 'setup' as const, label: 'Setup' },
@@ -739,7 +794,7 @@ export default function App() {
           <button
             type="button"
             onClick={handlePrimaryAction}
-            disabled={syncingLive || radarActionPending || (tab === 'playbook' && playbookLoading) || (tab === 'paper' && paperLoading)}
+            disabled={syncingLive || radarActionPending || (tab === 'playbook' && playbookLoading) || (tab === 'cvd' && cvdLoading)}
             className="px-4 py-2 text-xs font-semibold bg-slate-900 text-white rounded-lg hover:bg-slate-800 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             {tab === 'radar'
@@ -752,15 +807,19 @@ export default function App() {
                 ? playbookLoading
                   ? 'Updating...'
                   : 'Refresh Scan'
-                : tab === 'paper'
-                  ? paperLoading
+                : tab === 'cvd'
+                  ? cvdLoading
                     ? 'Scanning...'
-                    : 'Scan Now'
-                  : tab === 'chart'
-                    ? syncingLive
-                      ? 'Syncing...'
-                      : 'Sync Live'
-                    : 'Open Radar'}
+                    : 'Refresh CVD'
+                  : tab === 'paper'
+                    ? paperLoading
+                      ? 'Updating...'
+                      : 'Refresh Paper'
+                    : tab === 'chart'
+                      ? syncingLive
+                        ? 'Syncing...'
+                        : 'Sync Live'
+                      : 'Open Radar'}
           </button>
         </div>
       </header>
@@ -806,21 +865,41 @@ export default function App() {
             loading={playbookLoading}
             onRefresh={(force) => { void fetchPlaybookBoard(force); }}
             onOpenChart={handleOpenFromRadar}
-            onPaperBuy={(token) => { void handlePaperBuyFromPlaybook(token); }}
           />
         )}
 
-        {/* PAPER: Continuous Playbook Level Study (Real Angel One OPTSTK) */}
+        {/* CVD DIVERGENCE: 5m Absorption & Exhaustion Scanner */}
+        {tab === 'cvd' && (
+          <CvdDivergenceTab
+            data={cvdData}
+            loading={cvdLoading}
+            polarity={cvdPolarity}
+            minBars={cvdMinBars}
+            mode={cvdMode}
+            onChangePolarity={(p) => {
+              setCvdPolarity(p);
+            }}
+            onChangeMinBars={(m) => {
+              setCvdMinBars(m);
+            }}
+            onChangeMode={(m) => {
+              setCvdMode(m);
+            }}
+            onRefresh={() => { void fetchCvdDivergences(); }}
+            onOpenChart={handleOpenFromRadar}
+          />
+        )}
+
+        {/* PAPER: Automated 3-rule strategy (VP bias + 9:20 breakout + CVD extreme) */}
         {tab === 'paper' && (
           <PaperTradingTab
-            paper={paperState}
+            state={paperState}
             loading={paperLoading}
-            error={paperError}
-            onScanNow={() => { void callPaperPost('/api/paper/scan-now'); }}
-            onClosePosition={(positionId) => { void callPaperPost('/api/paper/close', { positionId }); }}
-            onCloseAll={() => { void callPaperPost('/api/paper/close-all'); }}
-            onClearAll={() => { void callPaperPost('/api/paper/clear'); }}
-            onTestTelegram={() => { void callPaperPost('/api/paper/test-telegram'); }}
+            replay={paperReplay}
+            replaying={paperReplaying}
+            onToggleEnabled={(en) => { void handleTogglePaper(en); }}
+            onCloseTrade={(id) => { void handleClosePaperTrade(id); }}
+            onRunReplay={() => { void handleRunPaperReplay(); }}
             onOpenChart={handleOpenFromRadar}
           />
         )}
