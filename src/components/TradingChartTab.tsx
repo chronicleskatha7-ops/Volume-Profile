@@ -78,6 +78,7 @@ export function TradingChartTab({ liveSnapshot }: TradingChartTabProps) {
   const [cvdPolarity, setCvdPolarity] = useState<CvdPolarityMode>('close_prev');
 
   const [showVp, setShowVp] = useState(true);
+  const [showDeltaVp, setShowDeltaVp] = useState(true);
   const [showCompositeVp, setShowCompositeVp] = useState(true);
   const [showCompositeNodes, setShowCompositeNodes] = useState(true);
   const [showSessionLevels, setShowSessionLevels] = useState(true);
@@ -337,6 +338,7 @@ export function TradingChartTab({ liveSnapshot }: TradingChartTabProps) {
     unifiedConfluenceZones,
     chartDivergences,
     showVp,
+    showDeltaVp,
     showCompositeVp,
     showCompositeNodes,
     showSessionLevels,
@@ -353,6 +355,7 @@ export function TradingChartTab({ liveSnapshot }: TradingChartTabProps) {
     unifiedConfluenceZones,
     chartDivergences,
     showVp,
+    showDeltaVp,
     showCompositeVp,
     showCompositeNodes,
     showSessionLevels,
@@ -377,6 +380,7 @@ export function TradingChartTab({ liveSnapshot }: TradingChartTabProps) {
       unifiedConfluenceZones: confZones,
       chartDivergences: divs,
       showVp: vpOn,
+      showDeltaVp: deltaVpOn,
       showCompositeVp: cvpOn,
       showCompositeNodes: nodesOn,
       showSessionLevels: lvlOn,
@@ -508,19 +512,127 @@ export function TradingChartTab({ liveSnapshot }: TradingChartTabProps) {
         }
       }
 
-      // Per-session Up/Down Volume Profile histogram (skip only if zoomed insanely far out)
-      if (vpOn && sessionW >= 26 && sess.bins.length > 0) {
-        const maxHistW = Math.min(130, sessionW * 0.34);
+      // Per-session Volume Delta (left side, diverging around 0) + Up/Down Volume Profile histogram
+      if ((vpOn || deltaVpOn) && sessionW >= 26 && sess.bins.length > 0) {
+        const showDelta = deltaVpOn;
+        const showVolProf = vpOn;
+        const laneGap = showDelta && showVolProf ? (sessionW >= 72 ? 4 : 2) : 0;
+        const deltaPadLeft = showDelta ? (sessionW >= 72 ? 2 : 1) : 0;
+        const deltaW = showDelta
+          ? showVolProf
+            ? Math.min(72, Math.max(8, sessionW * 0.16))
+            : Math.min(92, Math.max(12, sessionW * 0.24))
+          : 0;
+        const vpStart = xStart + deltaPadLeft + deltaW + laneGap;
+        const maxHistW = showVolProf
+          ? showDelta
+            ? Math.min(116, Math.max(8, sessionW * 0.26))
+            : Math.min(130, sessionW * 0.34)
+          : 0;
+
         let maxVol = 0;
+        let maxAbsDelta = 0;
+        let deltaPocIdx = -1;
+        let minBinY = Infinity;
+        let maxBinY = -Infinity;
         for (let b = 0; b < sess.bins.length; b++) {
-          if (sess.bins[b].totalVolume > maxVol) maxVol = sess.bins[b].totalVolume;
+          const bin = sess.bins[b];
+          if (bin.totalVolume > maxVol) maxVol = bin.totalVolume;
+          const absD = Math.abs(bin.upVolume - bin.downVolume);
+          if (absD > maxAbsDelta) {
+            maxAbsDelta = absD;
+            deltaPocIdx = b;
+          }
         }
-        if (maxVol > 0) {
-          const yVah = series.priceToCoordinate(sess.summary.vah);
-          const yVal = series.priceToCoordinate(sess.summary.val);
+
+        const yVah = series.priceToCoordinate(sess.summary.vah);
+        const yVal = series.priceToCoordinate(sess.summary.val);
+
+        // Delta Profile lane (to the left of the day's Volume Profile)
+        if (showDelta && maxAbsDelta > 0) {
+          const dLeft = xStart + deltaPadLeft;
+          const spineX = dLeft + deltaW / 2;
+          const halfW = Math.max(4, deltaW / 2 - 1);
+
+          // Soft lane backing for Value Area alignment
+          if (yVah !== null && yVal !== null) {
+            ctx.fillStyle = 'rgba(241, 245, 249, 0.55)';
+            ctx.fillRect(dLeft, Math.min(yVah, yVal), deltaW, Math.max(1, Math.abs(yVal - yVah)));
+          }
+
+          for (let b = 0; b < sess.bins.length; b++) {
+            const bin = sess.bins[b];
+            const yTop = series.priceToCoordinate(bin.high);
+            const yBot = series.priceToCoordinate(bin.low);
+            if (yTop === null || yBot === null) continue;
+            const barH = Math.max(0.9, Math.abs(yBot - yTop));
+            const topY = Math.min(yTop, yBot);
+            if (topY < minBinY) minBinY = topY;
+            if (topY + barH > maxBinY) maxBinY = topY + barH;
+
+            const netDelta = bin.upVolume - bin.downVolume;
+            if (Math.abs(netDelta) < 1e-6) continue;
+            const barW = Math.max(0.8, (Math.abs(netDelta) / maxAbsDelta) * halfW);
+            const alpha = b === deltaPocIdx ? 0.92 : bin.inValueArea ? 0.78 : 0.4;
+
+            if (netDelta > 0) {
+              ctx.fillStyle = `rgba(16, 185, 129, ${alpha})`;
+              ctx.fillRect(spineX, topY, barW, barH);
+              if (b === deltaPocIdx && barH >= 2) {
+                ctx.strokeStyle = '#047857';
+                ctx.lineWidth = 0.85;
+                ctx.strokeRect(spineX, topY, barW, barH);
+              }
+            } else {
+              ctx.fillStyle = `rgba(225, 29, 72, ${alpha})`;
+              ctx.fillRect(spineX - barW, topY, barW, barH);
+              if (b === deltaPocIdx && barH >= 2) {
+                ctx.strokeStyle = '#9f1239';
+                ctx.lineWidth = 0.85;
+                ctx.strokeRect(spineX - barW, topY, barW, barH);
+              }
+            }
+          }
+
+          // Zero spine centered inside the Delta column
+          if (Number.isFinite(minBinY) && Number.isFinite(maxBinY) && maxBinY > minBinY) {
+            const sx = Math.round(spineX) + 0.5;
+            ctx.strokeStyle = 'rgba(71, 85, 105, 0.55)';
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.moveTo(sx, Math.max(0, minBinY));
+            ctx.lineTo(sx, Math.min(plotBottom, maxBinY));
+            ctx.stroke();
+
+            // Subtle divider between Delta and Volume Profile
+            if (showVolProf) {
+              const divX = Math.round(dLeft + deltaW + laneGap / 2) + 0.5;
+              ctx.strokeStyle = 'rgba(148, 163, 184, 0.4)';
+              ctx.beginPath();
+              ctx.moveTo(divX, Math.max(0, minBinY));
+              ctx.lineTo(divX, Math.min(plotBottom, maxBinY));
+              ctx.stroke();
+            }
+          }
+
+          // Micro footer label so traders can immediately identify Δ vs VP
+          if (deltaW >= 26 && plotBottom > 40) {
+            ctx.font = '600 9px "IBM Plex Mono", monospace';
+            const lbl = 'Δ';
+            const tw = ctx.measureText(lbl).width;
+            const lx = spineX - tw / 2;
+            ctx.fillStyle = 'rgba(255, 255, 255, 0.86)';
+            ctx.fillRect(lx - 2, plotBottom - 13, tw + 4, 11);
+            ctx.fillStyle = '#334155';
+            ctx.fillText(lbl, lx, plotBottom - 4.5);
+          }
+        }
+
+        // Volume Profile lane (shifted to the right of Delta when ΔVP is enabled)
+        if (showVolProf && maxVol > 0) {
           if (yVah !== null && yVal !== null) {
             ctx.fillStyle = 'rgba(241, 245, 249, 0.65)';
-            ctx.fillRect(xStart, Math.min(yVah, yVal), maxHistW, Math.max(1, Math.abs(yVal - yVah)));
+            ctx.fillRect(vpStart, Math.min(yVah, yVal), maxHistW, Math.max(1, Math.abs(yVal - yVah)));
           }
 
           for (let b = 0; b < sess.bins.length; b++) {
@@ -536,12 +648,23 @@ export function TradingChartTab({ liveSnapshot }: TradingChartTabProps) {
 
             if (upW > 0.3) {
               ctx.fillStyle = `rgba(8, 145, 178, ${alpha})`;
-              ctx.fillRect(xStart, topY, upW, barH);
+              ctx.fillRect(vpStart, topY, upW, barH);
             }
             if (dnW > 0.3) {
               ctx.fillStyle = `rgba(225, 29, 72, ${alpha})`;
-              ctx.fillRect(xStart + upW, topY, dnW, barH);
+              ctx.fillRect(vpStart + upW, topY, dnW, barH);
             }
+          }
+
+          if (showDelta && maxHistW >= 28 && plotBottom > 40) {
+            ctx.font = '600 9px "IBM Plex Mono", monospace';
+            const lbl = 'VP';
+            const tw = ctx.measureText(lbl).width;
+            const lx = vpStart + 2;
+            ctx.fillStyle = 'rgba(255, 255, 255, 0.86)';
+            ctx.fillRect(lx - 2, plotBottom - 13, tw + 4, 11);
+            ctx.fillStyle = '#334155';
+            ctx.fillText(lbl, lx, plotBottom - 4.5);
           }
         }
       }
@@ -1384,6 +1507,7 @@ export function TradingChartTab({ liveSnapshot }: TradingChartTabProps) {
     scheduleOverlayDraw();
   }, [
     showVp,
+    showDeltaVp,
     showCompositeVp,
     showCompositeNodes,
     compositeProfile,
@@ -1514,6 +1638,22 @@ export function TradingChartTab({ liveSnapshot }: TradingChartTabProps) {
     return mergedHistory.sessions.find((s) => s.date === activeBar.sessionDate) ?? null;
   }, [mergedHistory, activeBar]);
 
+  const activeSessionDelta = useMemo(() => {
+    if (!activeSession || activeSession.bins.length === 0) return null;
+    let netDelta = 0;
+    let maxAbs = -1;
+    let pocPrice: number | null = null;
+    for (const bin of activeSession.bins) {
+      const d = bin.upVolume - bin.downVolume;
+      netDelta += d;
+      if (Math.abs(d) > maxAbs) {
+        maxAbs = Math.abs(d);
+        pocPrice = bin.mid;
+      }
+    }
+    return { netDelta, pocPrice };
+  }, [activeSession]);
+
   const activeNpocCount = mergedHistory?.nakedPocs.filter((p) => p.status === 'ACTIVE').length ?? 0;
   const hoveredDiv = useMemo(() => {
     if (!activeBar || chartDivergences.length === 0) return null;
@@ -1617,6 +1757,7 @@ export function TradingChartTab({ liveSnapshot }: TradingChartTabProps) {
         <div className="flex flex-wrap items-center gap-1.5">
           {[
             { label: '30d VP', active: showVp, toggle: () => setShowVp((v) => !v), activeCls: 'bg-cyan-50 border-cyan-300 text-cyan-900' },
+            { label: 'ΔVP', active: showDeltaVp, toggle: () => setShowDeltaVp((v) => !v), activeCls: 'bg-emerald-50 border-emerald-300 text-emerald-900' },
             { label: 'cVP', active: showCompositeVp, toggle: () => setShowCompositeVp((v) => !v), activeCls: 'bg-indigo-50 border-indigo-300 text-indigo-900' },
             { label: 'HVN/LVN', active: showCompositeNodes, toggle: () => setShowCompositeNodes((v) => !v), activeCls: 'bg-fuchsia-50 border-fuchsia-300 text-fuchsia-900' },
             { label: 'VAH/POC/VAL', active: showSessionLevels, toggle: () => setShowSessionLevels((v) => !v), activeCls: 'bg-slate-100 border-slate-300 text-slate-900' },
@@ -1706,6 +1847,13 @@ export function TradingChartTab({ liveSnapshot }: TradingChartTabProps) {
                   <span className="text-slate-500">
                     {activeSession.bars.length}×1m · {fmtVol(activeSession.summary.totalVolume)} lots
                   </span>
+                  {showDeltaVp && activeSessionDelta && (
+                    <span className={activeSessionDelta.netDelta >= 0 ? 'text-emerald-700 font-semibold' : 'text-rose-700 font-semibold'}>
+                      Net Δ {activeSessionDelta.netDelta >= 0 ? '+' : ''}
+                      {fmtVol(activeSessionDelta.netDelta)}
+                      {activeSessionDelta.pocPrice !== null ? ` · ΔPOC ${fmtPrice(activeSessionDelta.pocPrice)}` : ''}
+                    </span>
+                  )}
                 </div>
               )}
               {showDivergences && hoveredDiv && (
