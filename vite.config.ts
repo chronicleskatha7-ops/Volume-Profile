@@ -38,9 +38,7 @@ export default defineConfig(() => {
         'react/jsx-runtime',
         'react/jsx-dev-runtime',
         'lucide-react',
-        'firebase/app',
-        'firebase/auth',
-        'firebase/firestore',
+        'lightweight-charts',
       ],
     },
     resolve: {

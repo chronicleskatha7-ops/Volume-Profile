@@ -3,7 +3,7 @@ import { scripMaster, type InstrumentRecord } from './scripMaster.ts';
 import { angelClient, AngelApiError, type AngelExchange, type CandleBar } from './angelClient.ts';
 import { computeNakedPocs, type NakedPocScanResult } from './nakedPoc.ts';
 import { computeVolumeProfile, type VolumeProfileConfig } from './volumeProfile.ts';
-import { profileStore, type ContractStoreFile, type StoreSummary, type StoredSessionRecord } from './profileStore.ts';
+import { profileStore, type ContractStoreFile, type StoredSessionRecord } from './profileStore.ts';
 import { angelWs, type SmartWsTick, type WsConnectionState } from './angelWs.ts';
 
 export type MarketPhase = 'PRE_OPEN' | 'LIVE' | 'POST_CLOSE' | 'CLOSED_WEEKEND' | 'CLOSED_OVERNIGHT';
@@ -179,7 +179,7 @@ class LiveVolumeProfileEngine extends EventEmitter {
   private health: EngineHealth = 'BOOTING';
   private instrument: InstrumentRecord | null = null;
   private preferredExchange: AngelExchange = 'NFO';
-  private preferredName = 'SBIN';
+  private preferredName = 'NIFTY';
   private preferredToken: string | null = null;
   private preWarmedForDay: string | null = null;
 
@@ -226,8 +226,8 @@ class LiveVolumeProfileEngine extends EventEmitter {
   private pushEvent(level: 'info' | 'warn' | 'error', message: string) {
     const { istTime } = getIstParts();
     this.events.unshift({ timeIst: istTime, level, message });
-    if (this.events.length > 35) {
-      this.events.length = 35;
+    if (this.events.length > 15) {
+      this.events.length = 15;
     }
   }
 
@@ -273,14 +273,20 @@ class LiveVolumeProfileEngine extends EventEmitter {
     this.started = true;
     this.bindWsListeners();
 
+    this.preferredExchange = 'NFO';
+    this.preferredName = 'NIFTY';
     const saved = profileStore.loadEngineState();
-    if (saved) {
-      this.preferredExchange = (saved.preferredExchange as AngelExchange) || 'NFO';
-      this.preferredName = saved.preferredName || 'SBIN';
-      this.preferredToken = saved.lastToken || null;
-      this.pushEvent('info', `Resumed saved futures preference: ${this.preferredName} (${this.preferredExchange}).`);
+    if (
+      saved &&
+      saved.preferredExchange === 'NFO' &&
+      saved.preferredName?.toUpperCase() === 'NIFTY' &&
+      saved.lastToken
+    ) {
+      this.preferredToken = saved.lastToken;
+      this.pushEvent('info', 'Resumed NIFTY (NFO) front-month futures engine.');
     } else {
-      this.pushEvent('info', 'Automated Volume Profile engine started (auto-resolving nearest active futures contract).');
+      this.preferredToken = null;
+      this.pushEvent('info', 'Started NIFTY-only Volume Profile engine (auto-resolving nearest active NIFTY future).');
     }
 
     // Initial boot run (deferred slightly after port binding)
@@ -303,10 +309,6 @@ class LiveVolumeProfileEngine extends EventEmitter {
     }
     angelWs.disconnect('PAUSED_CLOSED');
     this.started = false;
-  }
-
-  getCacheSummaries(): StoreSummary[] {
-    return profileStore.listStoredSummaries();
   }
 
   private computeFeedMode(phase: MarketPhase): FeedMode {
@@ -812,8 +814,8 @@ class LiveVolumeProfileEngine extends EventEmitter {
     if (!rec) {
       throw new Error(`Instrument ${exchange}:${token} not found in live Angel One Scrip Master.`);
     }
-    if (rec.category !== 'FUT') {
-      throw new Error('Automated Volume Profile desk only tracks futures contracts (NFO / BFO FUT).');
+    if (rec.category !== 'FUT' || rec.exch_seg !== 'NFO' || rec.name.toUpperCase() !== 'NIFTY') {
+      throw new Error('This desk is locked to NIFTY (NFO) front-month futures only.');
     }
 
     angelWs.disconnect('PAUSED_CLOSED');
@@ -879,7 +881,6 @@ class LiveVolumeProfileEngine extends EventEmitter {
         }
         this.updateCacheStatsFromStore(cachedStore, 0);
         this.health = 'READY_IDLE';
-        this.emit('scan_ready', { instrument: rec, scan: cachedScan });
       }
     }
 
@@ -1006,8 +1007,7 @@ class LiveVolumeProfileEngine extends EventEmitter {
           : null;
         const found =
           (savedRec && savedRec.category === 'FUT' && savedRec.expirySortKey >= todayUtcMs ? savedRec : null) ||
-          scripMaster.getNearestActiveFuture(this.preferredName, this.preferredExchange, ist.istDay) ||
-          scripMaster.search(this.preferredName, `${this.preferredExchange}_FUT`, 1)[0];
+          scripMaster.getNearestActiveFuture(this.preferredName, this.preferredExchange, ist.istDay);
 
         if (!found) {
           throw new Error(`No active ${this.preferredExchange} Futures contract found for ${this.preferredName}.`);
@@ -1112,7 +1112,6 @@ class LiveVolumeProfileEngine extends EventEmitter {
             this.liveLtp = cachedScan.latestSessionClose;
           }
           this.health = 'READY_IDLE';
-          this.emit('scan_ready', { instrument: inst, scan: cachedScan });
           this.emitUpdate();
         }
 
@@ -1320,7 +1319,6 @@ class LiveVolumeProfileEngine extends EventEmitter {
           'info',
           `${cacheLabel} for ${inst.symbol} · ${scan.activeNakedPocs.length} active Naked POCs.`,
         );
-        this.emit('scan_ready', { instrument: inst, scan });
         this.emitUpdate();
         return;
       }

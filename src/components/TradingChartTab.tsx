@@ -6,6 +6,7 @@ import {
   LineStyle,
   createChart,
   type IChartApi,
+  type IPriceLine,
   type ISeriesApi,
   type LogicalRange,
   type MouseEventParams,
@@ -13,7 +14,6 @@ import {
   type UTCTimestamp,
 } from 'lightweight-charts';
 import { Loader2, Maximize2, RefreshCw } from 'lucide-react';
-import { InstrumentSearch } from './InstrumentSearch.tsx';
 import {
   buildUnifiedConfluenceZones,
   computeCompositeProfile,
@@ -26,18 +26,19 @@ import {
   type CvdUnit,
   type MultiSessionCvdBar,
 } from '../lib/cvd.ts';
+import {
+  computeChartDivergences,
+  type ChartDivergenceMark,
+  type CvdDivMarkerMode,
+} from '../lib/cvdDivergence.ts';
 import type {
   ChartHistoryResponse,
   ChartHistorySession,
-  InstrumentRecord,
   LiveEngineSnapshot,
 } from '../types.ts';
 
 interface TradingChartTabProps {
   liveSnapshot: LiveEngineSnapshot | null;
-  selectedInstrument: InstrumentRecord | null;
-  switchingContract?: boolean;
-  onSwitchContract: (rec: InstrumentRecord) => Promise<void>;
 }
 
 const TIMEFRAMES: ChartTimeframe[] = [1, 3, 5, 15, 30, 60];
@@ -67,12 +68,7 @@ function fmtVol(v: number): string {
   return Math.round(v).toLocaleString('en-IN');
 }
 
-export function TradingChartTab({
-  liveSnapshot,
-  selectedInstrument,
-  switchingContract = false,
-  onSwitchContract,
-}: TradingChartTabProps) {
+export function TradingChartTab({ liveSnapshot }: TradingChartTabProps) {
   const [history, setHistory] = useState<ChartHistoryResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -89,14 +85,32 @@ export function TradingChartTab({
   const [showMitigatedNpocs, setShowMitigatedNpocs] = useState(false);
   const [showConfluence, setShowConfluence] = useState(true);
   const [showCvd, setShowCvd] = useState(true);
-  const [showPicker, setShowPicker] = useState(false);
+  const [showDivergences, setShowDivergences] = useState(true);
+  const [divMode, setDivMode] = useState<CvdDivMarkerMode>('both');
+  const [showOrb, setShowOrb] = useState(false);
+  const [edgeLevels, setEdgeLevels] = useState<{
+    orb15Low: number | null;
+    orb15High: number | null;
+    orb30Low: number | null;
+    orb30High: number | null;
+    action: 'BUY_CE' | 'BUY_PE' | 'NO_TRADE';
+    plan: {
+      futTriggerPrice: number;
+      futSlPrice: number;
+      futTarget1Price: number;
+      futTarget2Price: number;
+    } | null;
+  } | null>(null);
+  const edgePriceLinesRef = useRef<IPriceLine[]>([]);
 
   const [hoveredBar, setHoveredBar] = useState<MultiSessionCvdBar | null>(null);
 
   const priceWrapRef = useRef<HTMLDivElement | null>(null);
   const priceContainerRef = useRef<HTMLDivElement | null>(null);
   const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const cvdWrapRef = useRef<HTMLDivElement | null>(null);
   const cvdContainerRef = useRef<HTMLDivElement | null>(null);
+  const cvdOverlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
   const priceChartRef = useRef<IChartApi | null>(null);
   const priceSeriesRef = useRef<ISeriesApi<'Candlestick'> | null>(null);
@@ -114,13 +128,13 @@ export function TradingChartTab({
   const showCvdRef = useRef<boolean>(showCvd);
   showCvdRef.current = showCvd;
 
-  const activeInst = liveSnapshot?.instrument ?? selectedInstrument;
+  const activeInst = liveSnapshot?.instrument ?? null;
   const activeKey = activeInst ? `${activeInst.exch_seg}:${activeInst.token}` : null;
   const abortRef = useRef<AbortController | null>(null);
   const historyCacheRef = useRef<Map<string, ChartHistoryResponse>>(new Map());
 
-  const fetchHistory = useCallback(async (exchange?: string, token?: string) => {
-    const reqKey = exchange && token ? `${exchange}:${token}` : null;
+  const fetchHistory = useCallback(async () => {
+    const reqKey = activeKey;
     const cached = reqKey ? historyCacheRef.current.get(reqKey) : undefined;
     if (cached && !cached.summaryOnly) {
       loadedKeyRef.current = reqKey;
@@ -140,11 +154,7 @@ export function TradingChartTab({
     setLoading(!cached);
     setError(null);
     try {
-      const qs =
-        exchange && token
-          ? `?exchange=${encodeURIComponent(exchange)}&token=${encodeURIComponent(token)}`
-          : '';
-      const res = await fetch(`/api/live/chart-history${qs}`, {
+      const res = await fetch('/api/live/chart-history', {
         cache: 'no-store',
         signal: controller.signal,
       });
@@ -152,7 +162,7 @@ export function TradingChartTab({
       if (controller.signal.aborted) return;
       if (!res.ok) {
         if (!cached) {
-          setError(payload.error || 'Unable to load 30-day chart history.');
+          setError(payload.error || 'Unable to load 30-day NIFTY chart history.');
         }
         return;
       }
@@ -163,14 +173,14 @@ export function TradingChartTab({
     } catch (err) {
       if (controller.signal.aborted) return;
       if (!cached) {
-        setError(err instanceof Error ? err.message : 'Network error loading 30-day chart history.');
+        setError(err instanceof Error ? err.message : 'Network error loading 30-day NIFTY chart history.');
       }
     } finally {
       if (abortRef.current === controller) {
         setLoading(false);
       }
     }
-  }, []);
+  }, [activeKey]);
 
   const hasFullLiveScan = Boolean(
     activeInst &&
@@ -179,41 +189,55 @@ export function TradingChartTab({
       liveSnapshot.instrument?.token === activeInst.token,
   );
 
-  // Load 30-day history initially, on contract switch, or to upgrade a Daily VP summary once full 1m scan arrives
+  // Load 30-day NIFTY history initially or whenever the front-month contract rolls
   useEffect(() => {
-    if (switchingContract) {
-      const cached = activeKey ? historyCacheRef.current.get(activeKey) : undefined;
-      if (cached) {
-        setHistory(cached);
-        setLoading(false);
-      } else {
-        setLoading(true);
-      }
-      setError(null);
-      return;
-    }
     if (!activeInst) {
       void fetchHistory();
       return;
     }
     if (loadedKeyRef.current !== activeKey || (history?.summaryOnly && hasFullLiveScan)) {
-      void fetchHistory(activeInst.exch_seg, activeInst.token);
+      void fetchHistory();
     }
-  }, [activeKey, activeInst, switchingContract, hasFullLiveScan, history?.summaryOnly, fetchHistory]);
+  }, [activeKey, activeInst, hasFullLiveScan, history?.summaryOnly, fetchHistory]);
+
+  const liveScanSig = useMemo(() => {
+    const scan = liveSnapshot?.scan;
+    const inst = liveSnapshot?.instrument;
+    if (!scan || !inst) return '';
+    const bars = scan.latestSessionBars;
+    const lastBar = bars.length > 0 ? bars[bars.length - 1] : null;
+    const s = scan.latestProfileSummary;
+    return [
+      inst.exch_seg,
+      inst.token,
+      scan.latestSessionDate,
+      bars.length,
+      lastBar ? `${lastBar.epochMs}:${lastBar.high}:${lastBar.low}:${lastBar.close}:${lastBar.volume}` : '',
+      s ? `${s.poc}:${s.vah}:${s.val}:${s.totalVolume}` : '',
+      scan.activeNakedPocs.length,
+      scan.confluenceZones.length,
+    ].join('|');
+  }, [liveSnapshot]);
+
+  const liveSnapshotRef = useRef<LiveEngineSnapshot | null>(liveSnapshot);
+  liveSnapshotRef.current = liveSnapshot;
 
   // Merge real-time SSE updates into the latest session WITHOUT resetting zoom/pan
+  // or recomputing 31 days of CVD/composite profile when only non-bar metadata changed.
   const mergedHistory = useMemo<ChartHistoryResponse | null>(() => {
     if (!history) return null;
+    const snap = liveSnapshotRef.current;
     if (
-      !liveSnapshot?.instrument ||
-      !liveSnapshot.scan ||
-      liveSnapshot.instrument.token !== history.instrument.token ||
-      liveSnapshot.instrument.exch_seg !== history.instrument.exch_seg
+      !liveScanSig ||
+      !snap?.instrument ||
+      !snap.scan ||
+      snap.instrument.token !== history.instrument.token ||
+      snap.instrument.exch_seg !== history.instrument.exch_seg
     ) {
       return history;
     }
 
-    const scan = liveSnapshot.scan;
+    const scan = snap.scan;
     const latestDate = scan.latestSessionDate;
     const nextSessions: ChartHistorySession[] = [...history.sessions];
     const existingIdx = nextSessions.findIndex((s) => s.date === latestDate);
@@ -255,7 +279,7 @@ export function TradingChartTab({
       })),
       sessions: nextSessions,
     };
-  }, [history, liveSnapshot]);
+  }, [history, liveScanSig]);
 
   const cvdData = useMemo(() => {
     if (!mergedHistory) {
@@ -294,11 +318,24 @@ export function TradingChartTab({
     });
   }, [mergedHistory, compositeProfile]);
 
+  const chartDivergences = useMemo<ChartDivergenceMark[]>(() => {
+    if (!mergedHistory || mergedHistory.summaryOnly || !showDivergences || cvdData.bars.length === 0) {
+      return [];
+    }
+    return computeChartDivergences({
+      bars: cvdData.bars,
+      sessionBounds: cvdData.sessionBounds,
+      timeframe,
+      mode: divMode,
+    });
+  }, [mergedHistory, showDivergences, cvdData, timeframe, divMode]);
+
   const overlayStateRef = useRef({
     mergedHistory,
     cvdData,
     compositeProfile,
     unifiedConfluenceZones,
+    chartDivergences,
     showVp,
     showCompositeVp,
     showCompositeNodes,
@@ -306,12 +343,15 @@ export function TradingChartTab({
     showActiveNpocs,
     showMitigatedNpocs,
     showConfluence,
+    showDivergences,
+    showCvd,
   });
   overlayStateRef.current = {
     mergedHistory,
     cvdData,
     compositeProfile,
     unifiedConfluenceZones,
+    chartDivergences,
     showVp,
     showCompositeVp,
     showCompositeNodes,
@@ -319,6 +359,8 @@ export function TradingChartTab({
     showActiveNpocs,
     showMitigatedNpocs,
     showConfluence,
+    showDivergences,
+    showCvd,
   };
 
   const drawOverlay = useCallback(() => {
@@ -333,6 +375,7 @@ export function TradingChartTab({
       cvdData: cd,
       compositeProfile: cp,
       unifiedConfluenceZones: confZones,
+      chartDivergences: divs,
       showVp: vpOn,
       showCompositeVp: cvpOn,
       showCompositeNodes: nodesOn,
@@ -340,6 +383,8 @@ export function TradingChartTab({
       showActiveNpocs: actOn,
       showMitigatedNpocs: mitOn,
       showConfluence: confOn,
+      showDivergences: divOn,
+      showCvd: cvdOn,
     } = overlayStateRef.current;
 
     const dpr = window.devicePixelRatio || 1;
@@ -756,6 +801,159 @@ export function TradingChartTab({
         ctx.restore();
       }
     }
+
+    // Helper: draw divergence connectors + dots + compact label on a chart pane overlay canvas
+    const drawDivergenceLayer = (
+      targetCtx: CanvasRenderingContext2D,
+      targetChart: IChartApi,
+      targetSeries: ISeriesApi<'Candlestick'>,
+      tPlotRight: number,
+      tPlotBottom: number,
+      valueMode: 'price' | 'cvd',
+    ) => {
+      if (!divOn || divs.length === 0) return;
+      const tScale = targetChart.timeScale();
+
+      targetCtx.save();
+      targetCtx.beginPath();
+      targetCtx.rect(0, 0, tPlotRight, tPlotBottom);
+      targetCtx.clip();
+
+      for (const d of divs) {
+        const x1Raw = tScale.timeToCoordinate(d.time1 as UTCTimestamp);
+        const x2Raw = tScale.timeToCoordinate(d.time2 as UTCTimestamp);
+        const v1 = valueMode === 'price' ? d.price1 : d.cvd1;
+        const v2 = valueMode === 'price' ? d.price2 : d.cvd2;
+        const y1Raw = targetSeries.priceToCoordinate(v1);
+        const y2Raw = targetSeries.priceToCoordinate(v2);
+
+        if (
+          x1Raw === null ||
+          x2Raw === null ||
+          y1Raw === null ||
+          y2Raw === null ||
+          !Number.isFinite(x1Raw) ||
+          !Number.isFinite(x2Raw) ||
+          !Number.isFinite(y1Raw) ||
+          !Number.isFinite(y2Raw)
+        ) {
+          continue;
+        }
+        if (Math.max(x1Raw, x2Raw) < -16 || Math.min(x1Raw, x2Raw) > tPlotRight + 16) continue;
+        if (Math.max(y1Raw, y2Raw) < -16 || Math.min(y1Raw, y2Raw) > tPlotBottom + 16) continue;
+
+        const isBull = d.side === 'BULLISH';
+        const isSlope = d.source === 'SLOPE';
+        const alpha = d.invalidated ? 0.38 : 0.94;
+        const strokeColor = isBull
+          ? isSlope
+            ? `rgba(2, 132, 199, ${alpha})`
+            : `rgba(5, 150, 105, ${alpha})`
+          : isSlope
+            ? `rgba(217, 119, 6, ${alpha})`
+            : `rgba(225, 29, 72, ${alpha})`;
+        const bgColor = isBull
+          ? isSlope
+            ? `rgba(224, 242, 254, ${d.invalidated ? 0.55 : 0.94})`
+            : `rgba(209, 250, 229, ${d.invalidated ? 0.55 : 0.94})`
+          : isSlope
+            ? `rgba(254, 243, 199, ${d.invalidated ? 0.55 : 0.94})`
+            : `rgba(255, 228, 230, ${d.invalidated ? 0.55 : 0.94})`;
+        const textColor = isBull
+          ? isSlope
+            ? '#075985'
+            : '#065f46'
+          : isSlope
+            ? '#92400e'
+            : '#9f1239';
+
+        // Connector line
+        targetCtx.strokeStyle = strokeColor;
+        targetCtx.lineWidth = isSlope ? 1.65 : d.invalidated ? 1.25 : 2;
+        if (d.kind === 'EXHAUSTION') targetCtx.setLineDash([5, 3]);
+        else if (isSlope) targetCtx.setLineDash([2, 2.5]);
+        else targetCtx.setLineDash([]);
+
+        targetCtx.beginPath();
+        targetCtx.moveTo(x1Raw, y1Raw);
+        targetCtx.lineTo(x2Raw, y2Raw);
+        targetCtx.stroke();
+        targetCtx.setLineDash([]);
+
+        // Endpoint dots
+        const r = d.invalidated ? 2.5 : isSlope ? 2.8 : 3.4;
+        for (const [px, py] of [
+          [x1Raw, y1Raw],
+          [x2Raw, y2Raw],
+        ]) {
+          targetCtx.fillStyle = '#ffffff';
+          targetCtx.beginPath();
+          targetCtx.arc(px, py, r + 1.1, 0, Math.PI * 2);
+          targetCtx.fill();
+          targetCtx.fillStyle = strokeColor;
+          targetCtx.beginPath();
+          targetCtx.arc(px, py, r, 0, Math.PI * 2);
+          targetCtx.fill();
+        }
+
+        // Compact label near second endpoint (skip if zoomed ultra tight)
+        if (Math.abs(x2Raw - x1Raw) >= 14) {
+          const text = valueMode === 'price'
+            ? `${d.label} ${d.subLabel}`
+            : d.label;
+          targetCtx.font = '700 9px "IBM Plex Mono", monospace';
+          const tw = targetCtx.measureText(text).width;
+          const placeAbove = !isBull;
+          const rawLx = x2Raw - tw / 2;
+          const lx = Math.max(4, Math.min(tPlotRight - tw - 6, rawLx));
+          const ly = placeAbove
+            ? Math.max(12, Math.min(tPlotBottom - 4, y2Raw - 8))
+            : Math.max(12, Math.min(tPlotBottom - 4, y2Raw + 15));
+
+          targetCtx.fillStyle = bgColor;
+          targetCtx.fillRect(lx - 3, ly - 8.5, tw + 6, 11);
+          targetCtx.strokeStyle = strokeColor;
+          targetCtx.lineWidth = 0.75;
+          targetCtx.strokeRect(lx - 3, ly - 8.5, tw + 6, 11);
+          targetCtx.fillStyle = textColor;
+          targetCtx.textAlign = 'left';
+          targetCtx.fillText(text, lx, ly);
+        }
+      }
+
+      targetCtx.restore();
+    };
+
+    // 4. Price-pane CVD divergence marks
+    drawDivergenceLayer(ctx, chart, series, plotRight, plotBottom, 'price');
+
+    // 5. CVD-pane synchronized divergence marks
+    const cvdCanvas = cvdOverlayCanvasRef.current;
+    const cvdChart = cvdChartRef.current;
+    const cvdSeries = cvdSeriesRef.current;
+    const cvdWrap = cvdWrapRef.current;
+    if (cvdCanvas && cvdChart && cvdSeries && cvdWrap && cvdOn) {
+      const cw = cvdWrap.clientWidth;
+      const ch = cvdWrap.clientHeight;
+      if (cw > 0 && ch > 0) {
+        if (cvdCanvas.width !== Math.round(cw * dpr) || cvdCanvas.height !== Math.round(ch * dpr)) {
+          cvdCanvas.width = Math.round(cw * dpr);
+          cvdCanvas.height = Math.round(ch * dpr);
+          cvdCanvas.style.width = `${cw}px`;
+          cvdCanvas.style.height = `${ch}px`;
+        }
+        const cvdCtx = cvdCanvas.getContext('2d');
+        if (cvdCtx) {
+          cvdCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+          cvdCtx.clearRect(0, 0, cw, ch);
+          const cvdRightW = cvdChart.priceScale('right').width();
+          const cvdPlotRight = Math.max(0, cw - cvdRightW);
+          const cvdTimeH = cvdChart.timeScale().height();
+          const cvdPlotBottom = Math.max(0, ch - cvdTimeH);
+          drawDivergenceLayer(cvdCtx, cvdChart, cvdSeries, cvdPlotRight, cvdPlotBottom, 'cvd');
+        }
+      }
+    }
   }, []);
 
   const scheduleOverlayDraw = useCallback(() => {
@@ -913,22 +1111,48 @@ export function TradingChartTab({
     priceChart.timeScale().subscribeVisibleLogicalRangeChange(handlePriceRange);
     cvdChart.timeScale().subscribeVisibleLogicalRangeChange(handleCvdRange);
 
+    const syncCrosshairSafe = (
+      targetChart: IChartApi,
+      targetSeries: ISeriesApi<'Candlestick'>,
+      price: number,
+      chartTime: number,
+    ) => {
+      if (!Number.isFinite(price) || !Number.isFinite(chartTime)) return;
+      const t = chartTime as UTCTimestamp;
+      try {
+        // lightweight-charts throws "Value is null" if the series has no point/scale at this time or zero size
+        if (targetChart.timeScale().timeToCoordinate(t) === null) return;
+        if (targetSeries.priceToCoordinate(price) === null) return;
+        targetChart.setCrosshairPosition(price, t, targetSeries);
+      } catch {
+        // Ignore transient null-coordinate errors during symbol switches or container resizes
+      }
+    };
+
     const handlePriceCross = (param: MouseEventParams<Time>) => {
       const t = param.time as number | undefined;
       if (t !== undefined) {
         const bar = overlayStateRef.current.cvdData.byChartTime.get(t) ?? null;
         setHoveredBar(bar);
-        if (!syncingCrossRef.current && bar) {
+        if (!syncingCrossRef.current && showCvdRef.current && bar) {
           syncingCrossRef.current = true;
-          cvdChart.setCrosshairPosition(bar.cvdClose, bar.chartTime as UTCTimestamp, cvdSeries);
-          syncingCrossRef.current = false;
+          try {
+            syncCrosshairSafe(cvdChart, cvdSeries, bar.cvdClose, bar.chartTime);
+          } finally {
+            syncingCrossRef.current = false;
+          }
         }
       } else {
         setHoveredBar(null);
         if (!syncingCrossRef.current) {
           syncingCrossRef.current = true;
-          cvdChart.clearCrosshairPosition();
-          syncingCrossRef.current = false;
+          try {
+            cvdChart.clearCrosshairPosition();
+          } catch {
+            // Ignore transient teardown/empty-series errors
+          } finally {
+            syncingCrossRef.current = false;
+          }
         }
       }
     };
@@ -940,15 +1164,23 @@ export function TradingChartTab({
         setHoveredBar(bar);
         if (!syncingCrossRef.current && bar) {
           syncingCrossRef.current = true;
-          priceChart.setCrosshairPosition(bar.close, bar.chartTime as UTCTimestamp, priceSeries);
-          syncingCrossRef.current = false;
+          try {
+            syncCrosshairSafe(priceChart, priceSeries, bar.close, bar.chartTime);
+          } finally {
+            syncingCrossRef.current = false;
+          }
         }
       } else {
         setHoveredBar(null);
         if (!syncingCrossRef.current) {
           syncingCrossRef.current = true;
-          priceChart.clearCrosshairPosition();
-          syncingCrossRef.current = false;
+          try {
+            priceChart.clearCrosshairPosition();
+          } catch {
+            // Ignore transient teardown/empty-series errors
+          } finally {
+            syncingCrossRef.current = false;
+          }
         }
       }
     };
@@ -962,10 +1194,18 @@ export function TradingChartTab({
       priceChart.priceScale('right').applyOptions({ autoScale: true });
       scheduleOverlayDraw();
     };
+    const onCvdDblClick = () => {
+      cvdChart.priceScale('right').applyOptions({ autoScale: true });
+      scheduleOverlayDraw();
+    };
     priceEl.addEventListener('pointermove', onPointerRedraw);
     priceEl.addEventListener('pointerup', onPointerRedraw);
     priceEl.addEventListener('dblclick', onDblClick);
     priceEl.addEventListener('wheel', onPointerRedraw, { passive: true });
+    cvdEl.addEventListener('pointermove', onPointerRedraw);
+    cvdEl.addEventListener('pointerup', onPointerRedraw);
+    cvdEl.addEventListener('dblclick', onCvdDblClick);
+    cvdEl.addEventListener('wheel', onPointerRedraw, { passive: true });
 
     const ro = new ResizeObserver(() => {
       if (priceEl.clientWidth > 0 && priceEl.clientHeight > 0) {
@@ -989,6 +1229,10 @@ export function TradingChartTab({
       priceEl.removeEventListener('pointerup', onPointerRedraw);
       priceEl.removeEventListener('dblclick', onDblClick);
       priceEl.removeEventListener('wheel', onPointerRedraw);
+      cvdEl.removeEventListener('pointermove', onPointerRedraw);
+      cvdEl.removeEventListener('pointerup', onPointerRedraw);
+      cvdEl.removeEventListener('dblclick', onCvdDblClick);
+      cvdEl.removeEventListener('wheel', onPointerRedraw);
       priceChart.timeScale().unsubscribeVisibleLogicalRangeChange(handlePriceRange);
       cvdChart.timeScale().unsubscribeVisibleLogicalRangeChange(handleCvdRange);
       priceChart.unsubscribeCrosshairMove(handlePriceCross);
@@ -1149,8 +1393,94 @@ export function TradingChartTab({
     showMitigatedNpocs,
     showConfluence,
     showCvd,
+    showDivergences,
+    divMode,
+    chartDivergences,
     scheduleOverlayDraw,
   ]);
+
+  // Lazily subscribe to Option Edge levels ONLY when the optional ORB toggle is ON
+  useEffect(() => {
+    if (!showOrb) {
+      setEdgeLevels(null);
+      return;
+    }
+    const es = new EventSource('/api/option-edge/stream');
+    es.onmessage = (evt) => {
+      try {
+        const d = JSON.parse(evt.data) as {
+          action: 'BUY_CE' | 'BUY_PE' | 'NO_TRADE';
+          plan: { futTriggerPrice: number; futSlPrice: number; futTarget1Price: number; futTarget2Price: number } | null;
+          orderFlow?: { orb15Low?: number | null; orb15High?: number | null; orb30Low?: number | null; orb30High?: number | null };
+        };
+        setEdgeLevels({
+          orb15Low: d.orderFlow?.orb15Low ?? null,
+          orb15High: d.orderFlow?.orb15High ?? null,
+          orb30Low: d.orderFlow?.orb30Low ?? null,
+          orb30High: d.orderFlow?.orb30High ?? null,
+          action: d.action,
+          plan: d.plan,
+        });
+      } catch {
+        // ignore keep-alive frames
+      }
+    };
+    return () => {
+      es.close();
+    };
+  }, [showOrb]);
+
+  // Draw/clear native lightweight-charts price lines for ORB-15/30 and active Option Edge trade
+  useEffect(() => {
+    const series = priceSeriesRef.current;
+    if (!series) return;
+    for (const line of edgePriceLinesRef.current) {
+      try {
+        series.removePriceLine(line);
+      } catch {
+        // series may have been recreated
+      }
+    }
+    edgePriceLinesRef.current = [];
+    if (!showOrb || !edgeLevels) return;
+
+    const add = (price: number | null, title: string, color: string, lineStyle: LineStyle, lineWidth: 1 | 2 = 1) => {
+      if (price === null || !Number.isFinite(price) || price <= 0) return;
+      edgePriceLinesRef.current.push(
+        series.createPriceLine({
+          price,
+          color,
+          lineWidth,
+          lineStyle,
+          axisLabelVisible: true,
+          title,
+        }),
+      );
+    };
+
+    add(edgeLevels.orb15High, 'ORB15 H', '#6366f1', LineStyle.Dashed, 1);
+    add(edgeLevels.orb15Low, 'ORB15 L', '#6366f1', LineStyle.Dashed, 1);
+    add(edgeLevels.orb30High, 'ORB30 H', '#a855f7', LineStyle.Dotted, 1);
+    add(edgeLevels.orb30Low, 'ORB30 L', '#a855f7', LineStyle.Dotted, 1);
+
+    if (edgeLevels.plan && (edgeLevels.action === 'BUY_CE' || edgeLevels.action === 'BUY_PE')) {
+      add(edgeLevels.plan.futTriggerPrice, edgeLevels.action === 'BUY_CE' ? 'CE ENTRY' : 'PE ENTRY', '#0284c7', LineStyle.Solid, 2);
+      add(edgeLevels.plan.futSlPrice, 'SL', '#e11d48', LineStyle.Dashed, 2);
+      add(edgeLevels.plan.futTarget1Price, 'T1', '#059669', LineStyle.Dashed, 2);
+      add(edgeLevels.plan.futTarget2Price, 'T2', '#0d9488', LineStyle.Dotted, 2);
+    }
+
+    return () => {
+      for (const line of edgePriceLinesRef.current) {
+        try {
+          series.removePriceLine(line);
+        } catch {
+          // ignore
+        }
+      }
+      edgePriceLinesRef.current = [];
+    };
+  }, [showOrb, edgeLevels]);
 
   const jumpToDays = (days: number) => {
     const priceChart = priceChartRef.current;
@@ -1178,19 +1508,6 @@ export function TradingChartTab({
     scheduleOverlayDraw();
   };
 
-  const handleSelectInstrument = async (rec: InstrumentRecord) => {
-    setShowPicker(false);
-    setLoading(true);
-    setError(null);
-    try {
-      await onSwitchContract(rec);
-      await fetchHistory(rec.exch_seg, rec.token);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to switch futures contract.');
-      setLoading(false);
-    }
-  };
-
   const activeBar = hoveredBar ?? (cvdData.bars.length > 0 ? cvdData.bars[cvdData.bars.length - 1] : null);
   const activeSession = useMemo(() => {
     if (!mergedHistory || !activeBar) return null;
@@ -1198,32 +1515,34 @@ export function TradingChartTab({
   }, [mergedHistory, activeBar]);
 
   const activeNpocCount = mergedHistory?.nakedPocs.filter((p) => p.status === 'ACTIVE').length ?? 0;
+  const hoveredDiv = useMemo(() => {
+    if (!activeBar || chartDivergences.length === 0) return null;
+    for (let i = chartDivergences.length - 1; i >= 0; i--) {
+      const d = chartDivergences[i];
+      if (activeBar.chartTime >= d.time1 && activeBar.chartTime <= d.time2) return d;
+    }
+    return null;
+  }, [activeBar, chartDivergences]);
   const isLiveConnected =
     liveSnapshot?.marketPhase === 'LIVE' && liveSnapshot.wsState === 'CONNECTED';
 
   return (
-    <div className="flex flex-col gap-2.5 h-[calc(100vh-88px)] min-h-[600px]">
+    <div className="flex flex-col gap-2 h-[calc(100vh-70px)] min-h-[600px]">
       {/* Compact TradingView-style top control bar */}
       <div className="bg-white border border-slate-200 rounded-lg px-3 py-2 flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={() => setShowPicker((v) => !v)}
+          <span
             title={
               mergedHistory?.instrument.symbol
                 ? `Angel One feed: ${mergedHistory.instrument.symbol}`
                 : activeInst?.symbol
                   ? `Angel One feed: ${activeInst.symbol}`
-                  : 'Select continuous front-month futures'
+                  : 'NIFTY front-month futures'
             }
-            className="px-2.5 py-1.5 text-xs font-mono font-semibold bg-slate-900 text-white rounded-md hover:bg-slate-800 cursor-pointer whitespace-nowrap"
+            className="px-2.5 py-1.5 text-xs font-mono font-semibold bg-slate-900 text-white rounded-md whitespace-nowrap"
           >
-            {mergedHistory?.instrument.name
-              ? `${mergedHistory.instrument.name.toUpperCase()}1!`
-              : activeInst?.name
-                ? `${activeInst.name.toUpperCase()}1!`
-                : 'Select Futures'}
-          </button>
+            NIFTY1!
+          </span>
 
           {mergedHistory && (
             <span className="text-[11px] font-mono tabular-nums text-slate-500 hidden sm:inline">
@@ -1305,6 +1624,8 @@ export function TradingChartTab({
             { label: 'Mitigated', active: showMitigatedNpocs, toggle: () => setShowMitigatedNpocs((v) => !v), activeCls: 'bg-slate-100 border-slate-300 text-slate-700' },
             { label: 'Conf', active: showConfluence, toggle: () => setShowConfluence((v) => !v), activeCls: 'bg-amber-50 border-amber-200 text-amber-800' },
             { label: 'CVD 1D', active: showCvd, toggle: () => setShowCvd((v) => !v), activeCls: 'bg-teal-50 border-teal-300 text-teal-900' },
+            { label: 'Div', active: showDivergences, toggle: () => setShowDivergences((v) => !v), activeCls: 'bg-emerald-50 border-emerald-300 text-emerald-900' },
+            { label: 'ORB', active: showOrb, toggle: () => setShowOrb((v) => !v), activeCls: 'bg-indigo-50 border-indigo-300 text-indigo-900' },
           ].map((btn) => (
             <button
               key={btn.label}
@@ -1328,27 +1649,15 @@ export function TradingChartTab({
           </button>
           <button
             type="button"
-            onClick={() => void fetchHistory(activeInst?.exch_seg, activeInst?.token)}
+            onClick={() => void fetchHistory()}
             disabled={loading}
-            title="Reload 30-day chart history"
+            title="Reload 30-day NIFTY chart history"
             className="p-1.5 text-slate-600 hover:text-slate-900 border border-slate-200 rounded bg-white hover:bg-slate-50 disabled:opacity-40 cursor-pointer"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
           </button>
         </div>
       </div>
-
-      {/* Inline Contract Picker Drawer */}
-      {showPicker && (
-        <div className="bg-white border border-slate-200 rounded-lg p-3">
-          <InstrumentSearch
-            selected={activeInst ?? null}
-            onSelect={(rec) => {
-              void handleSelectInstrument(rec);
-            }}
-          />
-        </div>
-      )}
 
       {error && (
         <div className="bg-red-50 border border-red-200 rounded-lg px-3.5 py-2 text-xs text-red-800">
@@ -1399,6 +1708,34 @@ export function TradingChartTab({
                   </span>
                 </div>
               )}
+              {showDivergences && hoveredDiv && (
+                <div className="flex flex-wrap items-center gap-x-2 text-[10.5px]">
+                  <span
+                    className={`font-semibold ${
+                      hoveredDiv.side === 'BULLISH'
+                        ? hoveredDiv.source === 'SLOPE'
+                          ? 'text-sky-700'
+                          : 'text-emerald-700'
+                        : hoveredDiv.source === 'SLOPE'
+                          ? 'text-amber-700'
+                          : 'text-rose-700'
+                    }`}
+                  >
+                    {hoveredDiv.label} ({hoveredDiv.time1Ist}→{hoveredDiv.time2Ist})
+                  </span>
+                  <span className="text-slate-600">
+                    P {fmtPrice(hoveredDiv.price1)}→{fmtPrice(hoveredDiv.price2)}
+                  </span>
+                  <span className="text-slate-600">
+                    CVD {formatCvdValue(hoveredDiv.cvd1)}→{formatCvdValue(hoveredDiv.cvd2)}
+                    {hoveredDiv.r2 !== undefined ? ` · R² ${hoveredDiv.r2.toFixed(2)}` : ''}
+                    {hoveredDiv.cvdRatioPct !== undefined
+                      ? ` · ${hoveredDiv.cvdRatioPct > 0 ? '+' : ''}${hoveredDiv.cvdRatioPct}%`
+                      : ''}
+                    {hoveredDiv.invalidated ? ' · Broken' : ' · Active'}
+                  </span>
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -1425,7 +1762,26 @@ export function TradingChartTab({
               )}
             </div>
 
-            <div className="flex items-center gap-1.5 font-sans">
+            <div className="flex flex-wrap items-center gap-1.5 font-sans">
+              {showDivergences && (
+                <div className="flex items-center p-0.5 bg-slate-200/70 rounded" title="CVD divergence markings on Price & CVD panes">
+                  {(['pivot', 'slope', 'both'] as const).map((m) => (
+                    <button
+                      key={m}
+                      type="button"
+                      onClick={() => setDivMode(m)}
+                      className={`px-1.5 py-0.5 text-[10.5px] font-medium rounded cursor-pointer capitalize ${
+                        divMode === m ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'
+                      }`}
+                    >
+                      {m}
+                    </button>
+                  ))}
+                  <span className="px-1.5 text-[10px] font-mono tabular-nums text-slate-500">
+                    {chartDivergences.length}
+                  </span>
+                </div>
+              )}
               <div className="flex items-center p-0.5 bg-slate-200/70 rounded">
                 <button
                   type="button"
@@ -1469,7 +1825,13 @@ export function TradingChartTab({
             </div>
           </div>
 
-          <div ref={cvdContainerRef} className="w-full flex-1 min-h-0" />
+          <div ref={cvdWrapRef} className="relative w-full flex-1 min-h-0">
+            <div ref={cvdContainerRef} className="w-full h-full" />
+            <canvas
+              ref={cvdOverlayCanvasRef}
+              className="absolute inset-0 pointer-events-none z-10"
+            />
+          </div>
         </div>
         </div>
       </div>

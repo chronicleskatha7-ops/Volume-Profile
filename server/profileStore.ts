@@ -51,7 +51,6 @@ export interface StoreSummary {
 }
 
 const SAFE_PART_RE = /^[A-Z0-9_-]{1,24}$/;
-const CONTRACT_FILE_RE = /^[A-Z]+_\d+\.json$/;
 const STORE_VERSION = 1;
 const MAX_CHECKED_HOLIDAYS = 180;
 
@@ -67,7 +66,6 @@ function shiftDateIso(dateIso: string, deltaDays: number): string {
 export class ProfileStore {
   private readonly baseDir: string;
   private summaryCache = new Map<string, StoreSummary>();
-  private summaryCacheLoaded = false;
 
   constructor(dir = path.resolve(process.cwd(), 'data', 'store')) {
     this.baseDir = path.resolve(dir);
@@ -240,42 +238,6 @@ export class ProfileStore {
       lastSavedAtIso: store.updatedAtIso,
       lastNakedPocState: store.lastNakedPocState,
     };
-  }
-
-  countStoredContracts(): number {
-    try {
-      if (!fs.existsSync(this.baseDir)) return 0;
-      return fs.readdirSync(this.baseDir).filter((f) => CONTRACT_FILE_RE.test(f)).length;
-    } catch {
-      return 0;
-    }
-  }
-
-  listStoredSummaries(): StoreSummary[] {
-    if (this.summaryCacheLoaded) {
-      return Array.from(this.summaryCache.values());
-    }
-    try {
-      if (!fs.existsSync(this.baseDir)) return [];
-      const files = fs.readdirSync(this.baseDir).filter((f) => CONTRACT_FILE_RE.test(f));
-      for (const file of files) {
-        if (this.summaryCache.has(file)) continue;
-        const resolved = path.resolve(this.baseDir, file);
-        if (!resolved.startsWith(this.baseDir + path.sep)) continue;
-        try {
-          const parsed = JSON.parse(fs.readFileSync(resolved, 'utf8')) as ContractStoreFile;
-          if (parsed && parsed.version === STORE_VERSION && parsed.contract && parsed.sessions) {
-            this.summaryCache.set(file, this.summarize(parsed));
-          }
-        } catch {
-          // skip corrupt entries
-        }
-      }
-      this.summaryCacheLoaded = true;
-      return Array.from(this.summaryCache.values());
-    } catch {
-      return [];
-    }
   }
 
   loadEngineState(): { preferredExchange: string; preferredName: string; lastSymbol: string; lastToken: string; updatedAtIso: string } | null {
