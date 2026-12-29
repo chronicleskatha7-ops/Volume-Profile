@@ -41,6 +41,24 @@ interface TradingChartTabProps {
   liveSnapshot: LiveEngineSnapshot | null;
 }
 
+interface ChartTickDeltaProfile {
+  date: string;
+  binStep: number;
+  packetCount: number;
+  netDeltaLots: number;
+  deltaPocPrice: number | null;
+  deltaPocNetLots: number;
+  quotePct: number;
+  bins: Array<{
+    low: number;
+    high: number;
+    buyLots: number;
+    sellLots: number;
+    netDeltaLots: number;
+    totalLots: number;
+  }>;
+}
+
 const TIMEFRAMES: ChartTimeframe[] = [1, 3, 5, 15, 30, 60];
 const QUICK_RANGES = [
   { id: '1D', label: '1D', days: 1 },
@@ -79,6 +97,7 @@ export function TradingChartTab({ liveSnapshot }: TradingChartTabProps) {
 
   const [showVp, setShowVp] = useState(true);
   const [showDeltaVp, setShowDeltaVp] = useState(true);
+  const [tickDeltaProfiles, setTickDeltaProfiles] = useState<Record<string, ChartTickDeltaProfile>>({});
   const [showCompositeVp, setShowCompositeVp] = useState(true);
   const [showCompositeNodes, setShowCompositeNodes] = useState(true);
   const [showSessionLevels, setShowSessionLevels] = useState(true);
@@ -339,6 +358,7 @@ export function TradingChartTab({ liveSnapshot }: TradingChartTabProps) {
     chartDivergences,
     showVp,
     showDeltaVp,
+    tickDeltaProfiles,
     showCompositeVp,
     showCompositeNodes,
     showSessionLevels,
@@ -356,6 +376,7 @@ export function TradingChartTab({ liveSnapshot }: TradingChartTabProps) {
     chartDivergences,
     showVp,
     showDeltaVp,
+    tickDeltaProfiles,
     showCompositeVp,
     showCompositeNodes,
     showSessionLevels,
@@ -381,6 +402,7 @@ export function TradingChartTab({ liveSnapshot }: TradingChartTabProps) {
       chartDivergences: divs,
       showVp: vpOn,
       showDeltaVp: deltaVpOn,
+      tickDeltaProfiles: tickProfiles,
       showCompositeVp: cvpOn,
       showCompositeNodes: nodesOn,
       showSessionLevels: lvlOn,
@@ -512,119 +534,271 @@ export function TradingChartTab({ liveSnapshot }: TradingChartTabProps) {
         }
       }
 
-      // Per-session Volume Delta (left side, diverging around 0) + Up/Down Volume Profile histogram
+      // Per-session Volume Delta Spikes (left side, rotated thin spike bars diverging from 0) + Up/Down Volume Profile histogram
       if ((vpOn || deltaVpOn) && sessionW >= 26 && sess.bins.length > 0) {
         const showDelta = deltaVpOn;
         const showVolProf = vpOn;
-        const laneGap = showDelta && showVolProf ? (sessionW >= 72 ? 4 : 2) : 0;
-        const deltaPadLeft = showDelta ? (sessionW >= 72 ? 2 : 1) : 0;
+        const laneGap = showDelta && showVolProf ? (sessionW >= 320 ? 8 : sessionW >= 120 ? 5 : 2) : 0;
+        const deltaPadLeft = showDelta ? (sessionW >= 120 ? 4 : 1) : 0;
         const deltaW = showDelta
           ? showVolProf
-            ? Math.min(72, Math.max(8, sessionW * 0.16))
-            : Math.min(92, Math.max(12, sessionW * 0.24))
+            ? sessionW >= 320
+              ? Math.min(128, sessionW * 0.22)
+              : sessionW >= 120
+                ? Math.min(84, sessionW * 0.20)
+                : Math.min(54, Math.max(10, sessionW * 0.18))
+            : Math.min(140, Math.max(14, sessionW * 0.28))
           : 0;
         const vpStart = xStart + deltaPadLeft + deltaW + laneGap;
         const maxHistW = showVolProf
           ? showDelta
-            ? Math.min(116, Math.max(8, sessionW * 0.26))
+            ? Math.min(116, Math.max(8, sessionW * 0.24))
             : Math.min(130, sessionW * 0.34)
           : 0;
 
         let maxVol = 0;
-        let maxAbsDelta = 0;
-        let deltaPocIdx = -1;
-        let minBinY = Infinity;
-        let maxBinY = -Infinity;
         for (let b = 0; b < sess.bins.length; b++) {
-          const bin = sess.bins[b];
-          if (bin.totalVolume > maxVol) maxVol = bin.totalVolume;
-          const absD = Math.abs(bin.upVolume - bin.downVolume);
-          if (absD > maxAbsDelta) {
-            maxAbsDelta = absD;
-            deltaPocIdx = b;
-          }
+          if (sess.bins[b].totalVolume > maxVol) maxVol = sess.bins[b].totalVolume;
         }
 
         const yVah = series.priceToCoordinate(sess.summary.vah);
         const yVal = series.priceToCoordinate(sess.summary.val);
 
-        // Delta Profile lane (to the left of the day's Volume Profile)
-        if (showDelta && maxAbsDelta > 0) {
+        // Delta Spike lane (to the left of the day's Volume Profile — thin spaced stems, no solid block)
+        if (showDelta) {
           const dLeft = xStart + deltaPadLeft;
           const spineX = dLeft + deltaW / 2;
-          const halfW = Math.max(4, deltaW / 2 - 1);
+          const halfW = Math.max(4, deltaW / 2 - 4);
 
-          // Soft lane backing for Value Area alignment
-          if (yVah !== null && yVal !== null) {
-            ctx.fillStyle = 'rgba(241, 245, 249, 0.55)';
-            ctx.fillRect(dLeft, Math.min(yVah, yVal), deltaW, Math.max(1, Math.abs(yVal - yVah)));
+          // Estimate average bin pixel height so consecutive bins group cleanly into readable ~7px spike slots
+          const tickProf = tickProfiles[bound.date];
+          const useRealTickDelta = Boolean(
+            tickProf && tickProf.packetCount > 0 && tickProf.bins.length > 0,
+          );
+          const sourceBins = useRealTickDelta
+            ? tickProf.bins.map((b) => ({
+                low: b.low,
+                high: b.high,
+                netDelta: b.netDeltaLots,
+                totalVol: b.totalLots,
+              }))
+            : sess.bins.map((b) => ({
+                low: b.low,
+                high: b.high,
+                netDelta: b.upVolume - b.downVolume,
+                totalVol: b.totalVolume,
+              }));
+
+          const yLowAll = series.priceToCoordinate(sourceBins[0].low);
+          const yHighAll = series.priceToCoordinate(sourceBins[sourceBins.length - 1].high);
+          const totalPxSpan =
+            yLowAll !== null && yHighAll !== null ? Math.abs(yLowAll - yHighAll) : 0;
+          const avgBinPx = totalPxSpan > 0 ? totalPxSpan / sourceBins.length : 4;
+          const targetSlotPx = 7;
+          const groupSize = Math.max(1, Math.round(targetSlotPx / Math.max(0.5, avgBinPx)));
+
+          interface DeltaSpikeSlot {
+            yMid: number;
+            priceMid: number;
+            netDelta: number;
+            absDelta: number;
+            totalVol: number;
           }
 
-          for (let b = 0; b < sess.bins.length; b++) {
-            const bin = sess.bins[b];
-            const yTop = series.priceToCoordinate(bin.high);
-            const yBot = series.priceToCoordinate(bin.low);
-            if (yTop === null || yBot === null) continue;
-            const barH = Math.max(0.9, Math.abs(yBot - yTop));
-            const topY = Math.min(yTop, yBot);
-            if (topY < minBinY) minBinY = topY;
-            if (topY + barH > maxBinY) maxBinY = topY + barH;
+          const slots: DeltaSpikeSlot[] = [];
+          let maxAbsDelta = 0;
+          let sumAbsDelta = 0;
+          let nonZeroCount = 0;
+          let peakSlotIdx = -1;
+          let minSlotY = Infinity;
+          let maxSlotY = -Infinity;
 
-            const netDelta = bin.upVolume - bin.downVolume;
-            if (Math.abs(netDelta) < 1e-6) continue;
-            const barW = Math.max(0.8, (Math.abs(netDelta) / maxAbsDelta) * halfW);
-            const alpha = b === deltaPocIdx ? 0.92 : bin.inValueArea ? 0.78 : 0.4;
+          for (let b = 0; b < sourceBins.length; b += groupSize) {
+            const end = Math.min(sourceBins.length, b + groupSize);
+            let sumNet = 0;
+            let sumVol = 0;
+            let lowP = Infinity;
+            let highP = -Infinity;
+            for (let k = b; k < end; k++) {
+              const bin = sourceBins[k];
+              sumNet += bin.netDelta;
+              sumVol += bin.totalVol;
+              if (bin.low < lowP) lowP = bin.low;
+              if (bin.high > highP) highP = bin.high;
+            }
+            const priceMid = (lowP + highP) / 2;
+            const yMid = series.priceToCoordinate(priceMid);
+            if (yMid === null || !Number.isFinite(yMid)) continue;
+            if (yMid < minSlotY) minSlotY = yMid;
+            if (yMid > maxSlotY) maxSlotY = yMid;
 
-            if (netDelta > 0) {
-              ctx.fillStyle = `rgba(16, 185, 129, ${alpha})`;
-              ctx.fillRect(spineX, topY, barW, barH);
-              if (b === deltaPocIdx && barH >= 2) {
-                ctx.strokeStyle = '#047857';
-                ctx.lineWidth = 0.85;
-                ctx.strokeRect(spineX, topY, barW, barH);
-              }
-            } else {
-              ctx.fillStyle = `rgba(225, 29, 72, ${alpha})`;
-              ctx.fillRect(spineX - barW, topY, barW, barH);
-              if (b === deltaPocIdx && barH >= 2) {
-                ctx.strokeStyle = '#9f1239';
-                ctx.lineWidth = 0.85;
-                ctx.strokeRect(spineX - barW, topY, barW, barH);
-              }
+            const absDelta = Math.abs(sumNet);
+            const idx = slots.length;
+            slots.push({ yMid, priceMid, netDelta: sumNet, absDelta, totalVol: sumVol });
+            if (absDelta > 1e-6) {
+              sumAbsDelta += absDelta;
+              nonZeroCount++;
+            }
+            if (absDelta > maxAbsDelta) {
+              maxAbsDelta = absDelta;
+              peakSlotIdx = idx;
             }
           }
 
-          // Zero spine centered inside the Delta column
-          if (Number.isFinite(minBinY) && Number.isFinite(maxBinY) && maxBinY > minBinY) {
+          if (maxAbsDelta > 0 && slots.length > 0) {
+            const avgAbsDelta = nonZeroCount > 0 ? sumAbsDelta / nonZeroCount : maxAbsDelta;
+
+            // Identify top 4 strongest spike indices for bold highlight + non-overlapping labels
+            const rankedIdx = slots
+              .map((s, idx) => ({ idx, absDelta: s.absDelta }))
+              .filter((r) => r.absDelta > 0)
+              .sort((a, b) => b.absDelta - a.absDelta);
+            const topSpikeSet = new Set<number>(
+              rankedIdx.slice(0, 4).filter((r) => r.absDelta >= avgAbsDelta * 1.45).map((r) => r.idx),
+            );
+            if (peakSlotIdx >= 0) topSpikeSet.add(peakSlotIdx);
+
+            // Crisp zero baseline (no shaded box behind Delta so it stays visually distinct from VP)
             const sx = Math.round(spineX) + 0.5;
-            ctx.strokeStyle = 'rgba(71, 85, 105, 0.55)';
-            ctx.lineWidth = 1;
-            ctx.beginPath();
-            ctx.moveTo(sx, Math.max(0, minBinY));
-            ctx.lineTo(sx, Math.min(plotBottom, maxBinY));
-            ctx.stroke();
-
-            // Subtle divider between Delta and Volume Profile
-            if (showVolProf) {
-              const divX = Math.round(dLeft + deltaW + laneGap / 2) + 0.5;
-              ctx.strokeStyle = 'rgba(148, 163, 184, 0.4)';
+            if (Number.isFinite(minSlotY) && Number.isFinite(maxSlotY) && maxSlotY >= minSlotY) {
+              ctx.strokeStyle = 'rgba(51, 65, 85, 0.6)';
+              ctx.lineWidth = 1;
               ctx.beginPath();
-              ctx.moveTo(divX, Math.max(0, minBinY));
-              ctx.lineTo(divX, Math.min(plotBottom, maxBinY));
+              ctx.moveTo(sx, Math.max(0, minSlotY - 4));
+              ctx.lineTo(sx, Math.min(plotBottom, maxSlotY + 4));
               ctx.stroke();
-            }
-          }
 
-          // Micro footer label so traders can immediately identify Δ vs VP
-          if (deltaW >= 26 && plotBottom > 40) {
-            ctx.font = '600 9px "IBM Plex Mono", monospace';
-            const lbl = 'Δ';
-            const tw = ctx.measureText(lbl).width;
-            const lx = spineX - tw / 2;
-            ctx.fillStyle = 'rgba(255, 255, 255, 0.86)';
-            ctx.fillRect(lx - 2, plotBottom - 13, tw + 4, 11);
-            ctx.fillStyle = '#334155';
-            ctx.fillText(lbl, lx, plotBottom - 4.5);
+              // Subtle lane divider between Delta Spikes and Volume Profile
+              if (showVolProf) {
+                const divX = Math.round(dLeft + deltaW + laneGap / 2) + 0.5;
+                ctx.strokeStyle = 'rgba(148, 163, 184, 0.35)';
+                ctx.setLineDash([2, 3]);
+                ctx.beginPath();
+                ctx.moveTo(divX, Math.max(0, minSlotY - 4));
+                ctx.lineTo(divX, Math.min(plotBottom, maxSlotY + 4));
+                ctx.stroke();
+                ctx.setLineDash([]);
+              }
+            }
+
+            // Pass 1: quiet normal stems so spikes tower above background noise
+            for (let i = 0; i < slots.length; i++) {
+              const s = slots[i];
+              if (s.absDelta < 1e-6) continue;
+              const ratio = s.absDelta / Math.max(avgAbsDelta, 1e-6);
+              const isMajor = topSpikeSet.has(i) || ratio >= 1.9;
+              if (isMajor) continue;
+              if (s.yMid < -6 || s.yMid > plotBottom + 6) continue;
+
+              const barW = Math.max(1.2, (s.absDelta / maxAbsDelta) * halfW);
+              const isPos = s.netDelta > 0;
+              const isElevated = ratio >= 1.35;
+              const stemH = isElevated ? 2.2 : 1.25;
+              const alpha = isElevated ? 0.68 : 0.28;
+
+              ctx.fillStyle = isPos
+                ? `rgba(16, 185, 129, ${alpha})`
+                : `rgba(225, 29, 72, ${alpha})`;
+              const x0 = isPos ? spineX : spineX - barW;
+              ctx.fillRect(x0, s.yMid - stemH / 2, barW, stemH);
+            }
+
+            // Pass 2: major delta spikes (bold stem + round cap + guide tick to VP + value label)
+            const placedLabelYs: number[] = [];
+            for (const r of rankedIdx) {
+              const i = r.idx;
+              const s = slots[i];
+              const ratio = s.absDelta / Math.max(avgAbsDelta, 1e-6);
+              const isMajor = topSpikeSet.has(i) || ratio >= 1.9;
+              if (!isMajor) continue;
+              if (s.yMid < 4 || s.yMid > plotBottom - 4) continue;
+
+              const isPeak = i === peakSlotIdx;
+              const isPos = s.netDelta > 0;
+              const barW = Math.max(4, (s.absDelta / maxAbsDelta) * halfW);
+              const stemH = isPeak ? 4 : 3.2;
+              const tipX = isPos ? spineX + barW : spineX - barW;
+              const x0 = isPos ? spineX : tipX;
+
+              // Subtle horizontal pointer guide from spike across to the Volume Profile
+              if (showVolProf && sessionW >= 120) {
+                ctx.strokeStyle = isPeak
+                  ? 'rgba(217, 119, 6, 0.55)'
+                  : isPos
+                    ? 'rgba(5, 150, 105, 0.35)'
+                    : 'rgba(225, 29, 72, 0.35)';
+                ctx.lineWidth = isPeak ? 1 : 0.75;
+                ctx.setLineDash([2, 2]);
+                ctx.beginPath();
+                ctx.moveTo(Math.max(tipX, spineX), s.yMid);
+                ctx.lineTo(vpStart, s.yMid);
+                ctx.stroke();
+                ctx.setLineDash([]);
+              }
+
+              // Bold spike bar
+              ctx.fillStyle = isPos ? '#059669' : '#e11d48';
+              ctx.beginPath();
+              ctx.roundRect(x0, s.yMid - stemH / 2, barW, stemH, 1.5);
+              ctx.fill();
+
+              // Spike tip dot cap (white ring so it pops sharply against candles/VP)
+              const dotR = isPeak ? 3.5 : 2.7;
+              ctx.fillStyle = '#ffffff';
+              ctx.beginPath();
+              ctx.arc(tipX, s.yMid, dotR + 1.1, 0, Math.PI * 2);
+              ctx.fill();
+              ctx.fillStyle = isPos ? '#047857' : '#be123c';
+              ctx.beginPath();
+              ctx.arc(tipX, s.yMid, dotR, 0, Math.PI * 2);
+              ctx.fill();
+              if (isPeak) {
+                ctx.strokeStyle = '#f59e0b';
+                ctx.lineWidth = 1.25;
+                ctx.beginPath();
+                ctx.arc(tipX, s.yMid, dotR + 1.5, 0, Math.PI * 2);
+                ctx.stroke();
+              }
+
+              // Exact signed delta label for top non-overlapping spikes when zoomed comfortably
+              if (deltaW >= 58 && placedLabelYs.length < 4 && (topSpikeSet.has(i) || isPeak)) {
+                const tooClose = placedLabelYs.some((py) => Math.abs(py - s.yMid) < 14);
+                if (!tooClose) {
+                  placedLabelYs.push(s.yMid);
+                  const txt = `${isPos ? '+' : '−'}${fmtVol(s.absDelta)}`;
+                  ctx.font = '700 8.5px "IBM Plex Mono", monospace';
+                  const tw = ctx.measureText(txt).width;
+                  // Place label cleanly away from the dot towards the opposite/outer space
+                  const lx = isPos
+                    ? Math.max(dLeft, spineX - tw - 5)
+                    : Math.min(dLeft + deltaW - tw - 2, spineX + 5);
+                  const ly = Math.max(12, Math.min(plotBottom - 16, s.yMid + 3));
+                  ctx.fillStyle = isPos
+                    ? 'rgba(236, 253, 245, 0.94)'
+                    : 'rgba(255, 241, 242, 0.94)';
+                  ctx.fillRect(lx - 2, ly - 8, tw + 4, 10.5);
+                  ctx.fillStyle = isPos ? '#065f46' : '#9f1239';
+                  ctx.fillText(txt, lx, ly);
+                }
+              }
+            }
+
+            // Micro footer scale cue clearly labeling real recorded TICK Δ vs 1m proxy
+            if (deltaW >= 26 && plotBottom > 40) {
+              ctx.font = useRealTickDelta
+                ? '700 8.5px "IBM Plex Mono", monospace'
+                : '600 8.5px "IBM Plex Mono", monospace';
+              const tag = useRealTickDelta ? 'TICK Δ' : '1m Δ';
+              const lbl = deltaW >= 68 ? `− ${tag} +` : tag;
+              const tw = ctx.measureText(lbl).width;
+              const lx = spineX - tw / 2;
+              ctx.fillStyle = useRealTickDelta
+                ? 'rgba(240, 253, 250, 0.94)'
+                : 'rgba(255, 255, 255, 0.88)';
+              ctx.fillRect(lx - 2, plotBottom - 13, tw + 4, 11);
+              ctx.fillStyle = useRealTickDelta ? '#0f766e' : '#64748b';
+              ctx.fillText(lbl, lx, plotBottom - 4.5);
+            }
           }
         }
 
@@ -1508,6 +1682,7 @@ export function TradingChartTab({ liveSnapshot }: TradingChartTabProps) {
   }, [
     showVp,
     showDeltaVp,
+    tickDeltaProfiles,
     showCompositeVp,
     showCompositeNodes,
     compositeProfile,
@@ -1522,6 +1697,88 @@ export function TradingChartTab({ liveSnapshot }: TradingChartTabProps) {
     chartDivergences,
     scheduleOverlayDraw,
   ]);
+
+  // Load real recorded Mode 3 SnapQuote Bid/Ask Tick Δ profiles & stream live updates when Δ Spikes is ON
+  useEffect(() => {
+    if (!showDeltaVp) return;
+    let cancelled = false;
+
+    fetch('/api/tick-delta/profiles?binStep=5', { cache: 'no-store' })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((payload: { profiles?: Record<string, ChartTickDeltaProfile> } | null) => {
+        if (cancelled || !payload?.profiles) return;
+        setTickDeltaProfiles(payload.profiles);
+      })
+      .catch(() => {
+        // non-fatal — chart falls back cleanly to 1m Δ proxy
+      });
+
+    const es = new EventSource('/api/tick-delta/stream?binStep=5&timeframe=5');
+    es.onmessage = (evt) => {
+      try {
+        const snap = JSON.parse(evt.data) as {
+          hasData?: boolean;
+          selectedDate?: string | null;
+          binStep?: number;
+          packetCount?: number;
+          netDeltaLots?: number;
+          deltaPocPrice?: number | null;
+          deltaPocNetLots?: number;
+          quality?: { quotePct?: number };
+          bins?: Array<{
+            low: number;
+            high: number;
+            buyLots: number;
+            sellLots: number;
+            netDeltaLots: number;
+            totalLots: number;
+          }>;
+        };
+        if (
+          !snap.hasData ||
+          !snap.selectedDate ||
+          !snap.packetCount ||
+          snap.packetCount <= 0 ||
+          !snap.bins ||
+          snap.bins.length === 0
+        ) {
+          return;
+        }
+        const dateKey = snap.selectedDate;
+        const nextProf: ChartTickDeltaProfile = {
+          date: dateKey,
+          binStep: snap.binStep ?? 5,
+          packetCount: snap.packetCount,
+          netDeltaLots: snap.netDeltaLots ?? 0,
+          deltaPocPrice: snap.deltaPocPrice ?? null,
+          deltaPocNetLots: snap.deltaPocNetLots ?? 0,
+          quotePct: snap.quality?.quotePct ?? 0,
+          bins: snap.bins.map((b) => ({
+            low: b.low,
+            high: b.high,
+            buyLots: b.buyLots,
+            sellLots: b.sellLots,
+            netDeltaLots: b.netDeltaLots,
+            totalLots: b.totalLots,
+          })),
+        };
+        setTickDeltaProfiles((prev) => {
+          const cur = prev[dateKey];
+          if (cur && cur.packetCount === nextProf.packetCount && cur.netDeltaLots === nextProf.netDeltaLots) {
+            return prev;
+          }
+          return { ...prev, [dateKey]: nextProf };
+        });
+      } catch {
+        // ignore keep-alive frames
+      }
+    };
+
+    return () => {
+      cancelled = true;
+      es.close();
+    };
+  }, [showDeltaVp]);
 
   // Lazily subscribe to Option Edge levels ONLY when the optional ORB toggle is ON
   useEffect(() => {
@@ -1639,20 +1896,33 @@ export function TradingChartTab({ liveSnapshot }: TradingChartTabProps) {
   }, [mergedHistory, activeBar]);
 
   const activeSessionDelta = useMemo(() => {
-    if (!activeSession || activeSession.bins.length === 0) return null;
+    if (!activeSession) return null;
+    const tickProf = tickDeltaProfiles[activeSession.date];
+    if (tickProf && tickProf.packetCount > 0 && tickProf.bins.length > 0) {
+      return {
+        source: 'TICK' as const,
+        netDelta: tickProf.netDeltaLots,
+        pocPrice: tickProf.deltaPocPrice,
+        pocDelta: tickProf.deltaPocNetLots,
+        quotePct: tickProf.quotePct,
+      };
+    }
+    if (activeSession.bins.length === 0) return null;
     let netDelta = 0;
     let maxAbs = -1;
     let pocPrice: number | null = null;
+    let pocDelta = 0;
     for (const bin of activeSession.bins) {
       const d = bin.upVolume - bin.downVolume;
       netDelta += d;
       if (Math.abs(d) > maxAbs) {
         maxAbs = Math.abs(d);
         pocPrice = bin.mid;
+        pocDelta = d;
       }
     }
-    return { netDelta, pocPrice };
-  }, [activeSession]);
+    return { source: '1M' as const, netDelta, pocPrice, pocDelta, quotePct: null as number | null };
+  }, [activeSession, tickDeltaProfiles]);
 
   const activeNpocCount = mergedHistory?.nakedPocs.filter((p) => p.status === 'ACTIVE').length ?? 0;
   const hoveredDiv = useMemo(() => {
@@ -1757,7 +2027,7 @@ export function TradingChartTab({ liveSnapshot }: TradingChartTabProps) {
         <div className="flex flex-wrap items-center gap-1.5">
           {[
             { label: '30d VP', active: showVp, toggle: () => setShowVp((v) => !v), activeCls: 'bg-cyan-50 border-cyan-300 text-cyan-900' },
-            { label: 'ΔVP', active: showDeltaVp, toggle: () => setShowDeltaVp((v) => !v), activeCls: 'bg-emerald-50 border-emerald-300 text-emerald-900' },
+            { label: 'Δ Spikes', active: showDeltaVp, toggle: () => setShowDeltaVp((v) => !v), activeCls: 'bg-emerald-50 border-emerald-300 text-emerald-900' },
             { label: 'cVP', active: showCompositeVp, toggle: () => setShowCompositeVp((v) => !v), activeCls: 'bg-indigo-50 border-indigo-300 text-indigo-900' },
             { label: 'HVN/LVN', active: showCompositeNodes, toggle: () => setShowCompositeNodes((v) => !v), activeCls: 'bg-fuchsia-50 border-fuchsia-300 text-fuchsia-900' },
             { label: 'VAH/POC/VAL', active: showSessionLevels, toggle: () => setShowSessionLevels((v) => !v), activeCls: 'bg-slate-100 border-slate-300 text-slate-900' },
@@ -1849,9 +2119,16 @@ export function TradingChartTab({ liveSnapshot }: TradingChartTabProps) {
                   </span>
                   {showDeltaVp && activeSessionDelta && (
                     <span className={activeSessionDelta.netDelta >= 0 ? 'text-emerald-700 font-semibold' : 'text-rose-700 font-semibold'}>
-                      Net Δ {activeSessionDelta.netDelta >= 0 ? '+' : ''}
+                      <span className={activeSessionDelta.source === 'TICK' ? 'text-teal-700 mr-1' : 'text-slate-500 mr-1'}>
+                        {activeSessionDelta.source === 'TICK'
+                          ? `[TICK Δ${activeSessionDelta.quotePct !== null ? ` ${activeSessionDelta.quotePct}%Q` : ''}]`
+                          : '[1m Δ]'}
+                      </span>
+                      Net {activeSessionDelta.netDelta >= 0 ? '+' : ''}
                       {fmtVol(activeSessionDelta.netDelta)}
-                      {activeSessionDelta.pocPrice !== null ? ` · ΔPOC ${fmtPrice(activeSessionDelta.pocPrice)}` : ''}
+                      {activeSessionDelta.pocPrice !== null
+                        ? ` · ΔPOC ${fmtPrice(activeSessionDelta.pocPrice)} (${activeSessionDelta.pocDelta >= 0 ? '+' : ''}${fmtVol(activeSessionDelta.pocDelta)})`
+                        : ''}
                     </span>
                   )}
                 </div>

@@ -168,6 +168,24 @@ export interface TickDeltaPriceBinView {
   isDeltaPoc: boolean;
 }
 
+export interface TickDeltaChartProfile {
+  date: string;
+  binStep: number;
+  packetCount: number;
+  netDeltaLots: number;
+  deltaPocPrice: number | null;
+  deltaPocNetLots: number;
+  quotePct: number;
+  bins: Array<{
+    low: number;
+    high: number;
+    buyLots: number;
+    sellLots: number;
+    netDeltaLots: number;
+    totalLots: number;
+  }>;
+}
+
 export interface TickDeltaBarView {
   minuteIst: string;
   epochMs: number;
@@ -1572,6 +1590,37 @@ class TickDeltaEngine extends EventEmitter {
       bars,
       updatedAtIso: s.updatedAtIso,
     };
+  }
+
+  getChartDeltaProfiles(binStep = 5): {
+    dates: string[];
+    profiles: Record<string, TickDeltaChartProfile>;
+  } {
+    const safeStep = [1, 2, 5, 10].includes(binStep) ? binStep : 5;
+    const dates = this.listAvailableDates().slice(0, 35);
+    const profiles: Record<string, TickDeltaChartProfile> = {};
+    for (const date of dates) {
+      const snap = this.getSnapshotView({ date, binStep: safeStep, timeframe: 5 });
+      if (!snap.hasData || snap.packetCount <= 0 || snap.bins.length === 0) continue;
+      profiles[date] = {
+        date,
+        binStep: snap.binStep,
+        packetCount: snap.packetCount,
+        netDeltaLots: snap.netDeltaLots,
+        deltaPocPrice: snap.deltaPocPrice,
+        deltaPocNetLots: snap.deltaPocNetLots,
+        quotePct: snap.quality.quotePct,
+        bins: snap.bins.map((b) => ({
+          low: b.low,
+          high: b.high,
+          buyLots: b.buyLots,
+          sellLots: b.sellLots,
+          netDeltaLots: b.netDeltaLots,
+          totalLots: b.totalLots,
+        })),
+      };
+    }
+    return { dates: Object.keys(profiles), profiles };
   }
 }
 

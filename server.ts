@@ -221,6 +221,12 @@ app.get('/api/tick-delta/state', (req, res) => {
   res.json(tickDeltaEngine.getSnapshotView({ date, binStep, timeframe }));
 });
 
+app.get('/api/tick-delta/profiles', (req, res) => {
+  const rawBinStep = Number(req.query.binStep ?? 5);
+  const binStep = [1, 2, 5, 10].includes(rawBinStep) ? rawBinStep : 5;
+  res.json(tickDeltaEngine.getChartDeltaProfiles(binStep));
+});
+
 app.get('/api/tick-delta/stream', (req, res) => {
   const date = typeof req.query.date === 'string' ? req.query.date.trim() : undefined;
   const rawBinStep = Number(req.query.binStep ?? 5);
