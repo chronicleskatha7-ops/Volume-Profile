@@ -4,9 +4,11 @@ import path from 'node:path';
 import { angelClient, type CandleBar } from './angelClient.ts';
 import { angelWs, type SmartWsTarget, type SmartWsTick, type WsConnectionState } from './angelWs.ts';
 import { foUniverse, type FoFutureRecord, type FoOptionRecord, type FoUniverseStatus } from './foUniverse.ts';
+import { computeVolumeProfile } from './volumeProfile.ts';
 
 const STATE_FILE = path.resolve(process.cwd(), 'data', 'store', 'orb-scanner-paper.json');
 const BARS_CACHE_FILE = path.resolve(process.cwd(), 'data', 'store', 'orb-scanner-bars.json');
+const VP_CACHE_FILE = path.resolve(process.cwd(), 'data', 'store', 'orb-scanner-vp-cache.json');
 const IST_OFFSET_MS = 330 * 60 * 1000;
 const ORB_START_MIN = 9 * 60 + 15; // 09:15 IST
 const EOD_EXIT_MIN = 15 * 60 + 15; // 15:15 IST hard square-off
@@ -42,9 +44,25 @@ export interface OrbScannerConfig {
   orbMinutes: number;        // default 30 (5–120, multiple of 5)
   maxWatchCandles: number;   // default 6 (1–30 × 5m candles)
   vwapFilterEnabled: boolean; // default true (above VWAP = CE only, below = PE only)
+  vpShiftFilterEnabled: boolean; // default true (2-day VP shifting UP = CE only, DOWN = PE only)
   includeIndices: boolean;
   includeStocks: boolean;
   allowAfterCutoff: boolean;
+}
+
+export type VpShiftDirection = 'UP' | 'DOWN' | 'FLAT';
+
+export interface SymbolVpShift {
+  d1Date: string;
+  d1Poc: number;
+  d1Vah: number;
+  d1Val: number;
+  d2Date: string;
+  d2Poc: number;
+  d2Vah: number;
+  d2Val: number;
+  shift: VpShiftDirection;
+  pocShiftPct: number;
 }
 
 export interface FiveMinBar {
@@ -83,6 +101,7 @@ export interface ScannerRowView {
   orbRangePct: number | null;
   vwap: number | null;
   vwapBias: 'ABOVE' | 'BELOW' | null;
+  vpShift: SymbolVpShift | null;
   atr5m: number | null;
   barsCount: number;
   watchSide: 'CE' | 'PE' | null;
@@ -250,6 +269,13 @@ export interface OrbScannerSnapshot {
     lastCompletedIst: string | null;
     error: string | null;
   };
+  vpSync: {
+    running: boolean;
+    done: number;
+    total: number;
+    lastCompletedIst: string | null;
+    error: string | null;
+  };
   summary: {
     totalSymbols: number;
     orbFormingCount: number;
@@ -303,6 +329,7 @@ interface SymbolRuntimeState {
   lastTickMs: number;
   lastCumVol: number;
   angelVwap: number | null; // Official Angel One exchange VWAP (ATP / avgPrice)
+  vpShift: SymbolVpShift | null; // Last 2 completed trading days Volume Profile migration
 }
 
 interface PersistedState {
@@ -328,6 +355,7 @@ const DEFAULT_CONFIG: OrbScannerConfig = {
   orbMinutes: 30,
   maxWatchCandles: 6,
   vwapFilterEnabled: true,
+  vpShiftFilterEnabled: true,
   includeIndices: true,
   includeStocks: true,
   allowAfterCutoff: false,
@@ -346,6 +374,54 @@ function normalizeWatchCandles(val: number): number {
 
 function round2(n: number): number {
   return Math.round(n * 100) / 100;
+}
+
+function shiftDateIso(dateIso: string, deltaDays: number): string {
+  const [y, m, d] = dateIso.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d + deltaDays));
+  return `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}-${String(dt.getUTCDate()).padStart(2, '0')}`;
+}
+
+export function computeTwoDayVpShift(
+  d1Date: string,
+  d1Bars: CandleBar[],
+  d2Date: string,
+  d2Bars: CandleBar[],
+  tickSize: number,
+): SymbolVpShift | null {
+  if (d1Bars.length === 0 || d2Bars.length === 0) return null;
+  const vpConfig = {
+    rowsLayout: 'number_of_rows' as const,
+    rowSize: 100,
+    valueAreaPct: 70,
+    vaExpansion: 'two_row' as const,
+    pocTieBreak: 'center' as const,
+    tickSize: tickSize > 0 ? tickSize : 0.05,
+    snapToTick: true,
+  };
+  const vp1 = computeVolumeProfile(d1Bars, vpConfig).summary;
+  const vp2 = computeVolumeProfile(d2Bars, vpConfig).summary;
+  const pocShiftPct = vp1.poc > 0 ? round2(((vp2.poc - vp1.poc) / vp1.poc) * 100) : 0;
+
+  let shift: VpShiftDirection = 'FLAT';
+  if (vp2.poc > vp1.poc && vp2.vah >= vp1.vah && vp2.val >= vp1.val && (vp2.vah > vp1.vah || vp2.val > vp1.val)) {
+    shift = 'UP';
+  } else if (vp2.poc < vp1.poc && vp2.vah <= vp1.vah && vp2.val <= vp1.val && (vp2.vah < vp1.vah || vp2.val < vp1.val)) {
+    shift = 'DOWN';
+  }
+
+  return {
+    d1Date,
+    d1Poc: round2(vp1.poc),
+    d1Vah: round2(vp1.vah),
+    d1Val: round2(vp1.val),
+    d2Date,
+    d2Poc: round2(vp2.poc),
+    d2Vah: round2(vp2.vah),
+    d2Val: round2(vp2.val),
+    shift,
+    pocShiftPct,
+  };
 }
 
 /**
@@ -612,6 +688,15 @@ class OrbScannerEngine extends EventEmitter {
     error: null as string | null,
   };
   private lastBackfillAttemptDay = '';
+  private vpSync = {
+    running: false,
+    done: 0,
+    total: 0,
+    lastCompletedIst: null as string | null,
+    error: null as string | null,
+  };
+  private lastVpSyncDay = '';
+  private vpCacheByToken = new Map<string, SymbolVpShift>();
 
   constructor() {
     super();
@@ -658,6 +743,7 @@ class OrbScannerEngine extends EventEmitter {
           orbMinutes: normalizeOrbMinutes(raw.config.orbMinutes ?? DEFAULT_CONFIG.orbMinutes),
           maxWatchCandles: normalizeWatchCandles(raw.config.maxWatchCandles ?? DEFAULT_CONFIG.maxWatchCandles),
           vwapFilterEnabled: raw.config.vwapFilterEnabled !== undefined ? Boolean(raw.config.vwapFilterEnabled) : DEFAULT_CONFIG.vwapFilterEnabled,
+          vpShiftFilterEnabled: raw.config.vpShiftFilterEnabled !== undefined ? Boolean(raw.config.vpShiftFilterEnabled) : DEFAULT_CONFIG.vpShiftFilterEnabled,
           slippagePerUnitRs: 0,
         };
       }
@@ -830,6 +916,61 @@ class OrbScannerEngine extends EventEmitter {
     }
   }
 
+  private saveVpCacheToDisk(complete = false) {
+    try {
+      const todayIst = this.currentIstDay || getIstParts().istDay;
+      const entries: Record<string, SymbolVpShift> = {};
+      for (const [tok, vp] of this.vpCacheByToken.entries()) {
+        entries[tok] = vp;
+      }
+      fs.mkdirSync(path.dirname(VP_CACHE_FILE), { recursive: true });
+      const tmp = `${VP_CACHE_FILE}.tmp`;
+      fs.writeFileSync(
+        tmp,
+        JSON.stringify({ istDay: todayIst, complete, updatedAtIso: new Date().toISOString(), entries }),
+        'utf8',
+      );
+      fs.renameSync(tmp, VP_CACHE_FILE);
+    } catch {
+      // non-fatal
+    }
+  }
+
+  private hydrateVpCacheFromDisk(): number {
+    try {
+      if (!fs.existsSync(VP_CACHE_FILE)) return 0;
+      const todayIst = getIstParts().istDay;
+      const raw = JSON.parse(fs.readFileSync(VP_CACHE_FILE, 'utf8')) as {
+        istDay?: string;
+        complete?: boolean;
+        entries?: Record<string, SymbolVpShift>;
+      };
+      if (raw.istDay !== todayIst || !raw.entries) return 0;
+      let count = 0;
+      for (const [tok, vp] of Object.entries(raw.entries)) {
+        if (!vp || !vp.d1Date || !vp.d2Date || (vp.shift !== 'UP' && vp.shift !== 'DOWN' && vp.shift !== 'FLAT')) continue;
+        this.vpCacheByToken.set(tok, vp);
+        const st = this.states.get(tok);
+        if (st) {
+          st.vpShift = vp;
+          count++;
+        }
+      }
+      const hasMissingEnabled = Array.from(this.states.values()).some(
+        (s) => this.isTypeEnabled(s.fut.instrumenttype) && !s.vpShift,
+      );
+      if (raw.complete === true && !hasMissingEnabled && count > 0) {
+        this.lastVpSyncDay = todayIst;
+        this.vpSync.lastCompletedIst = getIstParts().istTime;
+      } else {
+        this.lastVpSyncDay = '';
+      }
+      return count;
+    } catch {
+      return 0;
+    }
+  }
+
   private syncWsStateFromShared(state: WsConnectionState) {
     if (state === 'CONNECTED') {
       this.wsState = 'CONNECTED';
@@ -924,6 +1065,10 @@ class OrbScannerEngine extends EventEmitter {
     try {
       await foUniverse.ensureLoaded(false);
       this.syncRuntimeStatesWithUniverse();
+      const vpRestored = this.hydrateVpCacheFromDisk();
+      if (vpRestored > 0) {
+        this.pushEvent('INFO', 'VP_CACHE', `Restored 2-day Volume Profile shift for ${vpRestored} symbols from disk`);
+      }
       const restored = this.hydrateBarsCacheFromDisk();
       if (restored > 0) {
         this.pushEvent('INFO', 'CACHE', `Restored today's intraday ORB levels for ${restored} symbols from disk`);
@@ -939,8 +1084,11 @@ class OrbScannerEngine extends EventEmitter {
       if (phase === 'LIVE') {
         this.syncSharedWsTargets();
         if (ist.minuteOfDay >= ORB_START_MIN + 5 && this.lastBackfillAttemptDay !== ist.istDay) {
-          void this.backfillTodayBars();
+          await this.backfillTodayBars();
         }
+      }
+      if (this.lastVpSyncDay !== ist.istDay) {
+        void this.refreshVolumeProfiles(false);
       }
     } catch (err) {
       this.pushEvent('INFO', 'UNIVERSE', `Universe load pending: ${err instanceof Error ? err.message : 'retry queued'}`);
@@ -998,6 +1146,7 @@ class OrbScannerEngine extends EventEmitter {
           lastTickMs: 0,
           lastCumVol: 0,
           angelVwap: null,
+          vpShift: this.vpCacheByToken.get(f.token) ?? null,
         });
       }
     }
@@ -1028,11 +1177,16 @@ class OrbScannerEngine extends EventEmitter {
     this.barsDirty = false;
     this.saveBarsCacheToDisk();
     this.lastBackfillAttemptDay = '';
+    this.lastVpSyncDay = '';
+    this.vpCacheByToken.clear();
     this.pushEvent('INFO', 'SESSION', `New trading session ${newIstDay} — ORB states reset`, istTime);
     void foUniverse.ensureLoaded(true).then(() => {
       this.syncRuntimeStatesWithUniverse();
       this.syncSharedWsTargets();
       this.emitUpdate(true);
+      if (angelClient.getStatus().configured) {
+        void this.refreshVolumeProfiles(true);
+      }
     }).catch(() => {
       this.syncRuntimeStatesWithUniverse();
       this.syncSharedWsTargets();
@@ -1094,9 +1248,9 @@ class OrbScannerEngine extends EventEmitter {
       }
     }
 
-    // Do NOT run the 230-token (5-batch) REST fallback while backfill is running,
-    // otherwise normal-priority quote polls starve background 1m candle backfill.
-    if (this.backfill.running) return;
+    // Do NOT run the 230-token (5-batch) REST fallback while backfill or VP sync is running,
+    // otherwise normal-priority quote polls starve background candle fetches.
+    if (this.backfill.running || this.vpSync.running) return;
 
     if (this.wsState !== 'CONNECTED' && (phase === 'LIVE' || this.hasMissingLtps())) {
       await this.pollAllFuturesRestQuotes();
@@ -1219,6 +1373,105 @@ class OrbScannerEngine extends EventEmitter {
       this.backfill.error = err instanceof Error ? err.message : 'Backfill error';
     } finally {
       this.backfill.running = false;
+      this.emitUpdate(true);
+    }
+  }
+
+  /**
+   * Computes last 2 completed trading days' Volume Profile (POC / VAH / VAL) per symbol
+   * using a single 5-minute range call per symbol from Angel One, cached daily on disk.
+   */
+  async refreshVolumeProfiles(forceAll = false): Promise<void> {
+    if (this.vpSync.running) return;
+    if (!angelClient.getStatus().configured) {
+      this.vpSync.error = 'Angel One credentials not configured.';
+      this.emitUpdate(true);
+      return;
+    }
+
+    const ist = getIstParts();
+    const targets = Array.from(this.states.values())
+      .filter((s) => this.isTypeEnabled(s.fut.instrumenttype))
+      .filter((s) => forceAll || !s.vpShift)
+      .sort((a, b) => {
+        const aRank = a.fut.instrumenttype === 'FUTIDX' ? 0 : 1;
+        const bRank = b.fut.instrumenttype === 'FUTIDX' ? 0 : 1;
+        return aRank - bRank || a.fut.name.localeCompare(b.fut.name);
+      });
+
+    if (targets.length === 0) {
+      this.lastVpSyncDay = ist.istDay;
+      this.vpSync.lastCompletedIst = ist.istTime;
+      this.emitUpdate(true);
+      return;
+    }
+
+    const fromDate = shiftDateIso(ist.istDay, -10);
+    const toDate = shiftDateIso(ist.istDay, -1);
+
+    this.vpSync = {
+      running: true,
+      done: 0,
+      total: targets.length,
+      lastCompletedIst: null,
+      error: null,
+    };
+    this.pushEvent('INFO', 'VP_SYNC', `Syncing 2-day Volume Profile shift for ${targets.length} NFO symbols`);
+    this.emitUpdate(true);
+
+    try {
+      let synced = 0;
+      let interrupted = false;
+      for (const st of targets) {
+        if (!this.shouldRun) {
+          interrupted = true;
+          break;
+        }
+        try {
+          const range = await angelClient.fetchOneMinuteCandlesRange({
+            exchange: 'NFO',
+            symboltoken: st.fut.token,
+            fromDate,
+            toDate,
+            fromTime: '09:15',
+            toTime: '15:29',
+            interval: 'FIVE_MINUTE',
+            priority: 'background',
+          });
+          const priorSessions = range.sessions.filter((s) => s.date < ist.istDay && s.bars.length > 0);
+          if (priorSessions.length >= 2) {
+            const d1 = priorSessions[priorSessions.length - 2];
+            const d2 = priorSessions[priorSessions.length - 1];
+            const shift = computeTwoDayVpShift(d1.date, d1.bars, d2.date, d2.bars, st.fut.tickSize || 0.05);
+            if (shift) {
+              st.vpShift = shift;
+              this.vpCacheByToken.set(st.fut.token, shift);
+              synced++;
+            }
+          }
+        } catch {
+          // continue cleanly on single-symbol miss
+        }
+        this.vpSync.done++;
+        if (this.vpSync.done % 10 === 0 || this.vpSync.done === this.vpSync.total) {
+          this.saveVpCacheToDisk(false);
+          this.emitUpdate(true);
+        }
+      }
+      if (!interrupted) {
+        this.saveVpCacheToDisk(true);
+        this.lastVpSyncDay = ist.istDay;
+        this.vpSync.lastCompletedIst = getIstParts().istTime;
+        this.recomputeAllStatesFromBars();
+        this.pushEvent('INFO', 'VP_SYNC', `2-day Volume Profile sync complete (${synced}/${this.vpSync.total} symbols)`);
+      } else {
+        this.saveVpCacheToDisk(false);
+      }
+    } catch (err) {
+      this.saveVpCacheToDisk(false);
+      this.vpSync.error = err instanceof Error ? err.message : 'VP sync error';
+    } finally {
+      this.vpSync.running = false;
       this.emitUpdate(true);
     }
   }
@@ -1465,12 +1718,22 @@ class OrbScannerEngine extends EventEmitter {
         ? st.angelVwap
         : computeSessionVwap(st.bars);
 
-    // 2. If SCANNING → detect ORB breakout close (with optional VWAP trend filter)
+    // 2. If SCANNING → detect ORB breakout close (with optional VWAP + 2-day VP Shift filters)
     if (st.stage === 'SCANNING') {
       if (bar.close > st.orbHigh) {
         if (this.config.vwapFilterEnabled && sessionVwap !== null && bar.close <= sessionVwap) {
           st.lastNote = `CE blocked: ${bar.close.toFixed(2)} ≤ VWAP ${sessionVwap.toFixed(2)} @ ${bar.timeIst}`;
           return;
+        }
+        if (this.config.vpShiftFilterEnabled) {
+          if (!st.vpShift) {
+            st.lastNote = `CE blocked: 2D VP loading @ ${bar.timeIst}`;
+            return;
+          }
+          if (st.vpShift.shift !== 'UP') {
+            st.lastNote = `CE blocked: 2D VP ${st.vpShift.shift} (${st.vpShift.pocShiftPct > 0 ? '+' : ''}${st.vpShift.pocShiftPct}%) @ ${bar.timeIst}`;
+            return;
+          }
         }
         st.stage = 'WATCH_CE';
         st.watchSide = 'CE';
@@ -1487,6 +1750,16 @@ class OrbScannerEngine extends EventEmitter {
         if (this.config.vwapFilterEnabled && sessionVwap !== null && bar.close >= sessionVwap) {
           st.lastNote = `PE blocked: ${bar.close.toFixed(2)} ≥ VWAP ${sessionVwap.toFixed(2)} @ ${bar.timeIst}`;
           return;
+        }
+        if (this.config.vpShiftFilterEnabled) {
+          if (!st.vpShift) {
+            st.lastNote = `PE blocked: 2D VP loading @ ${bar.timeIst}`;
+            return;
+          }
+          if (st.vpShift.shift !== 'DOWN') {
+            st.lastNote = `PE blocked: 2D VP ${st.vpShift.shift} (${st.vpShift.pocShiftPct > 0 ? '+' : ''}${st.vpShift.pocShiftPct}%) @ ${bar.timeIst}`;
+            return;
+          }
         }
         st.stage = 'WATCH_PE';
         st.watchSide = 'PE';
@@ -1522,6 +1795,20 @@ class OrbScannerEngine extends EventEmitter {
           if (!vwapOk) {
             st.stage = 'SKIPPED';
             st.lastNote = `Skipped ${isCe ? 'CE' : 'PE'} @ ${bar.timeIst}: close ${bar.close.toFixed(2)} vs VWAP ${sessionVwap.toFixed(2)}`;
+            if (opts.allowEntry) {
+              this.pushEvent('SKIP', st.fut.name, st.lastNote, opts.istTime);
+            }
+            return;
+          }
+        }
+
+        if (this.config.vpShiftFilterEnabled) {
+          const vpOk = st.vpShift ? (isCe ? st.vpShift.shift === 'UP' : st.vpShift.shift === 'DOWN') : false;
+          if (!vpOk) {
+            st.stage = 'SKIPPED';
+            st.lastNote = st.vpShift
+              ? `Skipped ${isCe ? 'CE' : 'PE'} @ ${bar.timeIst}: 2D VP ${st.vpShift.shift} (${st.vpShift.pocShiftPct > 0 ? '+' : ''}${st.vpShift.pocShiftPct}%)`
+              : `Skipped ${isCe ? 'CE' : 'PE'} @ ${bar.timeIst}: 2D VP unavailable`;
             if (opts.allowEntry) {
               this.pushEvent('SKIP', st.fut.name, st.lastNote, opts.istTime);
             }
@@ -2098,9 +2385,27 @@ class OrbScannerEngine extends EventEmitter {
         rulesChanged = true;
       }
     }
+    if (partial.vpShiftFilterEnabled !== undefined) {
+      const next = Boolean(partial.vpShiftFilterEnabled);
+      if (next !== this.config.vpShiftFilterEnabled) {
+        this.config.vpShiftFilterEnabled = next;
+        rulesChanged = true;
+        if (next && this.lastVpSyncDay !== getIstParts().istDay && !this.vpSync.running) {
+          void this.refreshVolumeProfiles(false);
+        }
+      }
+    }
     if (partial.includeIndices !== undefined) this.config.includeIndices = Boolean(partial.includeIndices);
     if (partial.includeStocks !== undefined) this.config.includeStocks = Boolean(partial.includeStocks);
     if (partial.allowAfterCutoff !== undefined) this.config.allowAfterCutoff = Boolean(partial.allowAfterCutoff);
+
+    const hasMissingEnabledVp =
+      this.config.vpShiftFilterEnabled &&
+      Array.from(this.states.values()).some((s) => this.isTypeEnabled(s.fut.instrumenttype) && !s.vpShift);
+    if (hasMissingEnabledVp && !this.vpSync.running && (partial.includeIndices || partial.includeStocks)) {
+      this.lastVpSyncDay = '';
+      void this.refreshVolumeProfiles(false);
+    }
 
     if (rulesChanged) {
       this.recomputeAllStatesFromBars();
@@ -2161,6 +2466,7 @@ class OrbScannerEngine extends EventEmitter {
       lastTickMs: Date.now(),
       lastCumVol: 0,
       angelVwap: null,
+      vpShift: null,
     };
     this.states.set(fut.token, st);
     return st;
@@ -2289,6 +2595,7 @@ class OrbScannerEngine extends EventEmitter {
         orbRangePct,
         vwap,
         vwapBias,
+        vpShift: st.vpShift,
         atr5m: st.atr14,
         barsCount: st.bars.length,
         watchSide: st.watchSide,
@@ -2328,6 +2635,7 @@ class OrbScannerEngine extends EventEmitter {
       updatedIst: ist.istTime,
       updatedAtIso: new Date().toISOString(),
       backfill: { ...this.backfill },
+      vpSync: { ...this.vpSync },
       summary: {
         totalSymbols: rows.length,
         orbFormingCount,

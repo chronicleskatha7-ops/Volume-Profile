@@ -318,6 +318,11 @@ app.post('/api/orb-scanner/backfill', (_req, res) => {
   res.json(orbScannerEngine.getSnapshot());
 });
 
+app.post('/api/orb-scanner/refresh-vp', (_req, res) => {
+  void orbScannerEngine.refreshVolumeProfiles(true);
+  res.json(orbScannerEngine.getSnapshot());
+});
+
 app.post('/api/orb-scanner/square-off', (req, res) => {
   try {
     const positionId =

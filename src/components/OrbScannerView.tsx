@@ -39,6 +39,7 @@ interface OrbScannerConfig {
   orbMinutes: number;
   maxWatchCandles: number;
   vwapFilterEnabled: boolean;
+  vpShiftFilterEnabled: boolean;
   includeIndices: boolean;
   includeStocks: boolean;
   allowAfterCutoff: boolean;
@@ -72,6 +73,18 @@ interface ScannerRowView {
   orbRangePct: number | null;
   vwap: number | null;
   vwapBias: 'ABOVE' | 'BELOW' | null;
+  vpShift: {
+    d1Date: string;
+    d1Poc: number;
+    d1Vah: number;
+    d1Val: number;
+    d2Date: string;
+    d2Poc: number;
+    d2Vah: number;
+    d2Val: number;
+    shift: 'UP' | 'DOWN' | 'FLAT';
+    pocShiftPct: number;
+  } | null;
   atr5m: number | null;
   barsCount: number;
   watchSide: 'CE' | 'PE' | null;
@@ -190,6 +203,13 @@ interface OrbScannerSnapshot {
   updatedIst: string;
   updatedAtIso: string;
   backfill: {
+    running: boolean;
+    done: number;
+    total: number;
+    lastCompletedIst: string | null;
+    error: string | null;
+  };
+  vpSync: {
     running: boolean;
     done: number;
     total: number;
@@ -454,6 +474,11 @@ export function OrbScannerView() {
                 VWAP FILTER
               </span>
             )}
+            {snap.config.vpShiftFilterEnabled && (
+              <span className="px-2 py-0.5 text-[10.5px] font-mono font-bold rounded border bg-sky-50 text-sky-800 border-sky-200">
+                2D VP FILTER
+              </span>
+            )}
             {s.dailyLocked && (
               <span className="px-2 py-0.5 text-[10.5px] font-mono font-bold rounded border bg-rose-50 text-rose-800 border-rose-200">
                 DAILY LOCKED
@@ -496,6 +521,26 @@ export function OrbScannerView() {
               <>
                 <Activity className="w-3.5 h-3.5" />
                 Backfill ORB
+              </>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void postJson('/api/orb-scanner/refresh-vp', undefined, 'refresh-vp')}
+            disabled={snap.vpSync?.running || busyAction === 'refresh-vp'}
+            title="Sync last 2 completed trading days' Volume Profile (POC / VAH / VAL) from Angel One"
+            className="px-2.5 py-1.5 text-xs font-semibold bg-white border border-slate-200 rounded-md text-slate-700 hover:bg-slate-50 disabled:opacity-50 inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+          >
+            {snap.vpSync?.running ? (
+              <>
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                VP {snap.vpSync.done}/{snap.vpSync.total}
+              </>
+            ) : (
+              <>
+                <TrendingUp className="w-3.5 h-3.5" />
+                Sync 2D VP
               </>
             )}
           </button>
@@ -555,7 +600,7 @@ export function OrbScannerView() {
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h3 className="text-xs font-bold uppercase tracking-wider text-slate-700">Strategy &amp; Risk Settings (Saved to Disk)</h3>
             <span className="text-[11px] text-slate-500">
-              Rule: {draft.orbMinutes}m ORB breakout{draft.vwapFilterEnabled ? ' + VWAP bias' : ''} → retest &amp; reject in next {draft.maxWatchCandles} × 5m bars → ATM CE/PE (0 slippage)
+              Rule: {draft.orbMinutes}m ORB breakout{draft.vwapFilterEnabled ? ' + VWAP bias' : ''}{draft.vpShiftFilterEnabled ? ' + 2D VP shift' : ''} → retest &amp; reject in next {draft.maxWatchCandles} × 5m bars → ATM CE/PE (0 slippage)
             </span>
           </div>
 
@@ -621,6 +666,14 @@ export function OrbScannerView() {
                   onChange={(e) => setDraft({ ...draft, vwapFilterEnabled: e.target.checked })}
                 />
                 <span>VWAP Filter <span className="text-slate-500">(Above = CE · Below = PE)</span></span>
+              </label>
+              <label className="inline-flex items-center gap-2 cursor-pointer text-slate-800">
+                <input
+                  type="checkbox"
+                  checked={draft.vpShiftFilterEnabled}
+                  onChange={(e) => setDraft({ ...draft, vpShiftFilterEnabled: e.target.checked })}
+                />
+                <span>2D VP Shift <span className="text-slate-500">(Shifting Up = CE · Down = PE)</span></span>
               </label>
               <div className="text-[10.5px] font-mono text-emerald-700 font-semibold">
                 HFT Fill Mode: Exact Live Ask / Bid · 0 slippage
@@ -896,7 +949,7 @@ export function OrbScannerView() {
 
         {snap.openPositions.length === 0 ? (
           <div className="px-4 py-6 text-center text-xs text-slate-500">
-            No open option positions right now. When a watched F&amp;O symbol retests and rejects its {snap.config.orbMinutes}m ORB level within {snap.config.maxWatchCandles} × 5m candles{snap.config.vwapFilterEnabled ? ' aligned with VWAP' : ''}, the ATM CE/PE paper trade opens automatically at live Ask (0 slippage) with a trailing ATR stop.
+            No open option positions right now. When a watched F&amp;O symbol retests and rejects its {snap.config.orbMinutes}m ORB level within {snap.config.maxWatchCandles} × 5m candles{snap.config.vwapFilterEnabled ? ' aligned with VWAP' : ''}{snap.config.vpShiftFilterEnabled ? ' & 2D VP shift' : ''}, the ATM CE/PE paper trade opens automatically at live Ask (0 slippage) with a trailing ATR stop.
           </div>
         ) : (
           <div className="overflow-x-auto">
@@ -1069,6 +1122,7 @@ export function OrbScannerView() {
                   <th className="px-2 py-2 text-right">Day %</th>
                   <th className="px-2 py-2 text-right">ORB Low – High</th>
                   <th className="px-2 py-2 text-right">VWAP</th>
+                  <th className="px-2 py-2 text-center">2D VP Shift</th>
                   <th className="px-2 py-2 text-right">5m ATR</th>
                   <th className="px-2 py-2 text-center">Watch Window</th>
                   <th className="px-2 py-2 text-left">ATM Contract</th>
@@ -1078,7 +1132,7 @@ export function OrbScannerView() {
               <tbody className="divide-y divide-slate-100">
                 {filteredRows.length === 0 ? (
                   <tr>
-                    <td colSpan={10} className="px-4 py-8 text-center text-xs text-slate-500 font-sans">
+                    <td colSpan={11} className="px-4 py-8 text-center text-xs text-slate-500 font-sans">
                       {snap.universe.state === 'loading'
                         ? 'Downloading live F&O universe from Angel One Scrip Master...'
                         : 'No F&O symbols match this filter.'}
@@ -1147,6 +1201,25 @@ export function OrbScannerView() {
                             >
                               {fmtNum(r.vwap)}{' '}
                               <span className="text-[10px]">{r.vwapBias === 'ABOVE' ? '↑' : r.vwapBias === 'BELOW' ? '↓' : ''}</span>
+                            </span>
+                          ) : (
+                            <span className="text-slate-400">—</span>
+                          )}
+                        </td>
+                        <td className="px-2 py-2 text-center whitespace-nowrap">
+                          {r.vpShift ? (
+                            <span
+                              title={`${r.vpShift.d1Date}: POC ${r.vpShift.d1Poc} (VA ${r.vpShift.d1Val}–${r.vpShift.d1Vah})\n${r.vpShift.d2Date}: POC ${r.vpShift.d2Poc} (VA ${r.vpShift.d2Val}–${r.vpShift.d2Vah})`}
+                              className={`inline-block px-1.5 py-0.5 text-[10px] font-mono font-bold rounded border ${
+                                r.vpShift.shift === 'UP'
+                                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                  : r.vpShift.shift === 'DOWN'
+                                    ? 'bg-rose-50 text-rose-700 border-rose-200'
+                                    : 'bg-slate-50 text-slate-600 border-slate-200'
+                              }`}
+                            >
+                              {r.vpShift.shift === 'UP' ? 'UP ↑' : r.vpShift.shift === 'DOWN' ? 'DOWN ↓' : 'FLAT →'}{' '}
+                              {r.vpShift.pocShiftPct > 0 ? `+${r.vpShift.pocShiftPct.toFixed(2)}%` : `${r.vpShift.pocShiftPct.toFixed(2)}%`}
                             </span>
                           ) : (
                             <span className="text-slate-400">—</span>

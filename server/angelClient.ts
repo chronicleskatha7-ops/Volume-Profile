@@ -708,6 +708,7 @@ class AngelClient {
     toTime: string;   // HH:mm (IST)
     priority?: 'high' | 'background';
     chunkSpanDays?: number;
+    interval?: 'ONE_MINUTE' | 'FIVE_MINUTE';
     shouldCancel?: () => boolean;
   }): Promise<{
     sessions: Array<{ date: string; bars: CandleBar[] }>;
@@ -751,7 +752,7 @@ class AngelClient {
             body: JSON.stringify({
               exchange: params.exchange,
               symboltoken: params.symboltoken,
-              interval: 'ONE_MINUTE',
+              interval: params.interval ?? 'ONE_MINUTE',
               fromdate: `${from} ${params.fromTime}`,
               todate: `${to} ${params.toTime}`,
             }),
