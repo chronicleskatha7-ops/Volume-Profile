@@ -319,7 +319,7 @@ export function computeNakedPocs(params: {
       group.push(item);
       continue;
     }
-    const anchor = group[group.length - 1].price;
+    const anchor = group[0].price;
     const pctDiff = anchor > 0 ? ((item.price - anchor) / anchor) * 100 : 0;
     if (pctDiff <= tol) {
       group.push(item);

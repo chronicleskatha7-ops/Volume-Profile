@@ -25,6 +25,7 @@ export interface AngelMarketQuote {
   bestBidQty: number;
   bestAsk: number;
   bestAskQty: number;
+  avgPrice: number; // Official Angel One exchange intraday VWAP (ATP)
 }
 
 export interface AngelOptionGreek {
@@ -245,6 +246,7 @@ class AngelClient {
                 low?: number;
                 close?: number;
                 tradeVolume?: number;
+                avgPrice?: number;
                 opnInterest?: number;
                 upperCircuit?: number;
                 lowerCircuit?: number;
@@ -301,6 +303,7 @@ class AngelClient {
             bestBidQty: Number(topBid?.quantity || 0),
             bestAsk: Number(topAsk?.price || 0),
             bestAskQty: Number(topAsk?.quantity || 0),
+            avgPrice: Number(item.avgPrice || 0),
           });
         }
         break;

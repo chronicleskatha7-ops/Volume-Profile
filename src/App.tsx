@@ -2,11 +2,11 @@ import { useCallback, useEffect, useState } from 'react';
 import { AlertCircle } from 'lucide-react';
 import { TradingChartTab } from './components/TradingChartTab.tsx';
 import { TickDeltaPanel } from './components/TickDeltaPanel.tsx';
-import { OptionEdgeView } from './components/OptionEdgeView.tsx';
-import { PaperTradingView } from './components/PaperTradingView.tsx';
+import { OrbScannerView } from './components/OrbScannerView.tsx';
+import { TelegramAlertsPanel } from './components/TelegramAlertsPanel.tsx';
 import type { HealthResponse, LiveEngineSnapshot } from './types.ts';
 
-type ViewMode = 'chart' | 'edge' | 'paper';
+type ViewMode = 'chart' | 'orb';
 
 export default function App() {
   const [health, setHealth] = useState<HealthResponse | null>(null);
@@ -14,6 +14,7 @@ export default function App() {
   const [syncingLive, setSyncingLive] = useState(false);
   const [syncError, setSyncError] = useState<string | null>(null);
   const [showTickDelta, setShowTickDelta] = useState(false);
+  const [showTelegram, setShowTelegram] = useState(false);
   const [view, setView] = useState<ViewMode>('chart');
 
   const fetchHealth = useCallback(async () => {
@@ -147,30 +148,30 @@ export default function App() {
               </button>
               <button
                 type="button"
-                onClick={() => setView('edge')}
+                onClick={() => setView('orb')}
                 className={`px-2.5 py-1 text-xs font-semibold rounded transition-colors cursor-pointer whitespace-nowrap ${
-                  view === 'edge'
+                  view === 'orb'
                     ? 'bg-white text-slate-900 shadow-xs'
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
-                Option Edge
-              </button>
-              <button
-                type="button"
-                onClick={() => setView('paper')}
-                className={`px-2.5 py-1 text-xs font-semibold rounded transition-colors cursor-pointer whitespace-nowrap ${
-                  view === 'paper'
-                    ? 'bg-white text-slate-900 shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                Auto Paper
+                ORB Scanner
               </button>
             </nav>
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setShowTelegram((v) => !v)}
+              className={`px-3 py-1.5 text-xs font-semibold rounded-md border transition-colors whitespace-nowrap cursor-pointer ${
+                showTelegram
+                  ? 'bg-sky-50 border-sky-300 text-sky-900'
+                  : 'bg-white border-slate-200 text-slate-700 hover:text-slate-900 hover:bg-slate-50'
+              }`}
+            >
+              Telegram
+            </button>
             <button
               type="button"
               onClick={() => setShowTickDelta((v) => !v)}
@@ -215,14 +216,15 @@ export default function App() {
           <div className="flex-1 min-w-0">
             {view === 'chart' ? (
               <TradingChartTab liveSnapshot={liveSnapshot} />
-            ) : view === 'edge' ? (
-              <OptionEdgeView />
             ) : (
-              <PaperTradingView />
+              <OrbScannerView />
             )}
           </div>
           {showTickDelta && (
             <TickDeltaPanel onClose={() => setShowTickDelta(false)} />
+          )}
+          {showTelegram && (
+            <TelegramAlertsPanel onClose={() => setShowTelegram(false)} />
           )}
         </div>
       </main>

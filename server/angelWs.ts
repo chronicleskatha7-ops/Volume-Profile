@@ -173,10 +173,27 @@ export class AngelWebSocketClient extends EventEmitter {
       }
     }
 
+    const primaryKey = this.target ? `${this.target.exchange}:${this.target.token}` : null;
+    const toUnsubscribe: SmartWsTarget[] = [];
+    for (const [k, t] of this.extraTargets.entries()) {
+      if (!nextMap.has(k) && k !== primaryKey) {
+        toUnsubscribe.push(t);
+      }
+    }
+
     this.extraTargets = nextMap;
 
-    if (this.ws && this.ws.readyState === WebSocket.OPEN && toSubscribe.length > 0) {
-      this.sendSubscribeBatch(this.ws, toSubscribe);
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      if (toUnsubscribe.length > 0) {
+        try {
+          this.sendUnsubscribeBatch(this.ws, toUnsubscribe);
+        } catch {
+          // non-fatal
+        }
+      }
+      if (toSubscribe.length > 0) {
+        this.sendSubscribeBatch(this.ws, toSubscribe);
+      }
     }
   }
 

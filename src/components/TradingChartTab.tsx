@@ -6,7 +6,6 @@ import {
   LineStyle,
   createChart,
   type IChartApi,
-  type IPriceLine,
   type ISeriesApi,
   type LogicalRange,
   type MouseEventParams,
@@ -19,6 +18,7 @@ import {
   computeCompositeProfile,
 } from '../lib/compositeProfile.ts';
 import {
+  bucketEpochSecIst,
   computeMultiSessionCvd,
   formatCvdValue,
   type ChartTimeframe,
@@ -101,27 +101,13 @@ export function TradingChartTab({ liveSnapshot }: TradingChartTabProps) {
   const [showCompositeVp, setShowCompositeVp] = useState(true);
   const [showCompositeNodes, setShowCompositeNodes] = useState(true);
   const [showSessionLevels, setShowSessionLevels] = useState(true);
+  const [showVwap, setShowVwap] = useState(true);
   const [showActiveNpocs, setShowActiveNpocs] = useState(true);
   const [showMitigatedNpocs, setShowMitigatedNpocs] = useState(false);
   const [showConfluence, setShowConfluence] = useState(true);
   const [showCvd, setShowCvd] = useState(true);
   const [showDivergences, setShowDivergences] = useState(true);
   const [divMode, setDivMode] = useState<CvdDivMarkerMode>('both');
-  const [showOrb, setShowOrb] = useState(false);
-  const [edgeLevels, setEdgeLevels] = useState<{
-    orb15Low: number | null;
-    orb15High: number | null;
-    orb30Low: number | null;
-    orb30High: number | null;
-    action: 'BUY_CE' | 'BUY_PE' | 'NO_TRADE';
-    plan: {
-      futTriggerPrice: number;
-      futSlPrice: number;
-      futTarget1Price: number;
-      futTarget2Price: number;
-    } | null;
-  } | null>(null);
-  const edgePriceLinesRef = useRef<IPriceLine[]>([]);
 
   const [hoveredBar, setHoveredBar] = useState<MultiSessionCvdBar | null>(null);
 
@@ -141,10 +127,15 @@ export function TradingChartTab({ liveSnapshot }: TradingChartTabProps) {
   const syncingCrossRef = useRef(false);
   const rafDrawRef = useRef<number | null>(null);
   const loadedKeyRef = useRef<string | null>(null);
+  const attemptedKeyRef = useRef<string | null>(null);
+  const nullFetchAttemptedRef = useRef(false);
+  const summaryUpgradeAttemptedKeyRef = useRef<string | null>(null);
   const didAutoZoomRef = useRef<string | null>(null);
   const lastDatasetKeyRef = useRef<string | null>(null);
   const prevBarsLenRef = useRef<number>(0);
   const lastPushedTimeRef = useRef<number>(-1);
+  const lastPriceSizeRef = useRef<{ w: number; h: number }>({ w: 0, h: 0 });
+  const lastCvdSizeRef = useRef<{ w: number; h: number }>({ w: 0, h: 0 });
   const showCvdRef = useRef<boolean>(showCvd);
   showCvdRef.current = showCvd;
 
@@ -158,21 +149,25 @@ export function TradingChartTab({ liveSnapshot }: TradingChartTabProps) {
     const cached = reqKey ? historyCacheRef.current.get(reqKey) : undefined;
     if (cached && !cached.summaryOnly) {
       loadedKeyRef.current = reqKey;
-      setHistory(cached);
-      setError(null);
-      setLoading(false);
+      attemptedKeyRef.current = reqKey;
+      setHistory((prev) => (prev === cached ? prev : cached));
+      setError((prev) => (prev === null ? prev : null));
+      setLoading((prev) => (prev ? false : prev));
       return;
     }
     if (cached) {
       loadedKeyRef.current = reqKey;
-      setHistory(cached);
+      setHistory((prev) => (prev === cached ? prev : cached));
     }
 
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
-    setLoading(!cached);
-    setError(null);
+    setLoading((prev) => {
+      const next = !cached;
+      return prev === next ? prev : next;
+    });
+    setError((prev) => (prev === null ? prev : null));
     try {
       const res = await fetch('/api/live/chart-history', {
         cache: 'no-store',
@@ -189,6 +184,7 @@ export function TradingChartTab({ liveSnapshot }: TradingChartTabProps) {
       const payloadKey = `${payload.instrument.exch_seg}:${payload.instrument.token}`;
       historyCacheRef.current.set(payloadKey, payload);
       loadedKeyRef.current = payloadKey;
+      attemptedKeyRef.current = reqKey ?? payloadKey;
       setHistory(payload);
     } catch (err) {
       if (controller.signal.aborted) return;
@@ -208,17 +204,33 @@ export function TradingChartTab({ liveSnapshot }: TradingChartTabProps) {
       liveSnapshot.instrument?.exch_seg === activeInst.exch_seg &&
       liveSnapshot.instrument?.token === activeInst.token,
   );
+  const isSummaryOnly = Boolean(history?.summaryOnly);
 
   // Load 30-day NIFTY history initially or whenever the front-month contract rolls
   useEffect(() => {
-    if (!activeInst) {
+    if (!activeKey) {
+      if (!nullFetchAttemptedRef.current) {
+        nullFetchAttemptedRef.current = true;
+        void fetchHistory();
+      }
+      return;
+    }
+
+    if (loadedKeyRef.current !== activeKey && attemptedKeyRef.current !== activeKey) {
+      attemptedKeyRef.current = activeKey;
       void fetchHistory();
       return;
     }
-    if (loadedKeyRef.current !== activeKey || (history?.summaryOnly && hasFullLiveScan)) {
+
+    if (
+      isSummaryOnly &&
+      hasFullLiveScan &&
+      summaryUpgradeAttemptedKeyRef.current !== activeKey
+    ) {
+      summaryUpgradeAttemptedKeyRef.current = activeKey;
       void fetchHistory();
     }
-  }, [activeKey, activeInst, hasFullLiveScan, history?.summaryOnly, fetchHistory]);
+  }, [activeKey, hasFullLiveScan, isSummaryOnly, fetchHistory]);
 
   const liveScanSig = useMemo(() => {
     const scan = liveSnapshot?.scan;
@@ -350,18 +362,55 @@ export function TradingChartTab({ liveSnapshot }: TradingChartTabProps) {
     });
   }, [mergedHistory, showDivergences, cvdData, timeframe, divMode]);
 
+  const vwapByChartTime = useMemo<Map<number, number>>(() => {
+    const map = new Map<number, number>();
+    if (!mergedHistory || mergedHistory.summaryOnly) return map;
+    const SESSION_OPEN_MIN = 9 * 60 + 15;
+    for (const sess of mergedHistory.sessions) {
+      if (!sess.bars || sess.bars.length === 0) continue;
+      let cumPv = 0;
+      let cumV = 0;
+      for (const b of sess.bars) {
+        const tp = (b.high + b.low + b.close) / 3;
+        const v = b.volume > 0 ? b.volume : 0;
+        cumPv += tp * v;
+        cumV += v;
+        if (cumV <= 0) continue;
+        const [hh, mm] = b.timeIst.split(':').map(Number);
+        const minOfDay = hh * 60 + mm;
+        const offset = Math.max(0, minOfDay - SESSION_OPEN_MIN);
+        const bucketStartMin = SESSION_OPEN_MIN + Math.floor(offset / timeframe) * timeframe;
+        const chartTime = bucketEpochSecIst(sess.date, bucketStartMin);
+        map.set(chartTime, cumPv / cumV);
+      }
+    }
+    return map;
+  }, [mergedHistory, timeframe]);
+
+  const angelLiveVwap =
+    liveSnapshot?.liveAtp &&
+    liveSnapshot.liveAtp > 0 &&
+    mergedHistory &&
+    liveSnapshot.instrument?.token === mergedHistory.instrument.token &&
+    liveSnapshot.instrument?.exch_seg === mergedHistory.instrument.exch_seg
+      ? liveSnapshot.liveAtp
+      : null;
+
   const overlayStateRef = useRef({
     mergedHistory,
     cvdData,
     compositeProfile,
     unifiedConfluenceZones,
     chartDivergences,
+    vwapByChartTime,
+    angelLiveVwap,
     showVp,
     showDeltaVp,
     tickDeltaProfiles,
     showCompositeVp,
     showCompositeNodes,
     showSessionLevels,
+    showVwap,
     showActiveNpocs,
     showMitigatedNpocs,
     showConfluence,
@@ -374,12 +423,15 @@ export function TradingChartTab({ liveSnapshot }: TradingChartTabProps) {
     compositeProfile,
     unifiedConfluenceZones,
     chartDivergences,
+    vwapByChartTime,
+    angelLiveVwap,
     showVp,
     showDeltaVp,
     tickDeltaProfiles,
     showCompositeVp,
     showCompositeNodes,
     showSessionLevels,
+    showVwap,
     showActiveNpocs,
     showMitigatedNpocs,
     showConfluence,
@@ -400,12 +452,15 @@ export function TradingChartTab({ liveSnapshot }: TradingChartTabProps) {
       compositeProfile: cp,
       unifiedConfluenceZones: confZones,
       chartDivergences: divs,
+      vwapByChartTime: vwapMap,
+      angelLiveVwap: a1Vwap,
       showVp: vpOn,
       showDeltaVp: deltaVpOn,
       tickDeltaProfiles: tickProfiles,
       showCompositeVp: cvpOn,
       showCompositeNodes: nodesOn,
       showSessionLevels: lvlOn,
+      showVwap: vwapOn,
       showActiveNpocs: actOn,
       showMitigatedNpocs: mitOn,
       showConfluence: confOn,
@@ -865,6 +920,34 @@ export function TradingChartTab({ liveSnapshot }: TradingChartTabProps) {
           }
         }
       }
+
+      // Per-session intraday VWAP curve (resets cleanly every morning at 09:15 IST)
+      if (vwapOn && !mh.summaryOnly && vwapMap.size > 0) {
+        ctx.strokeStyle = 'rgba(2, 132, 199, 0.95)';
+        ctx.lineWidth = 1.8;
+        ctx.lineJoin = 'round';
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        let started = false;
+        for (let bi = bound.firstBarIndex; bi <= bound.lastBarIndex; bi++) {
+          const bar = cd.bars[bi];
+          if (!bar) continue;
+          const vw = vwapMap.get(bar.chartTime);
+          if (vw === undefined || !Number.isFinite(vw)) continue;
+          const x = timeScale.timeToCoordinate(bar.chartTime as UTCTimestamp);
+          const y = series.priceToCoordinate(vw);
+          if (x === null || y === null || !Number.isFinite(x) || !Number.isFinite(y)) continue;
+          if (!started) {
+            ctx.moveTo(x, y);
+            started = true;
+          } else {
+            ctx.lineTo(x, y);
+          }
+        }
+        if (started) {
+          ctx.stroke();
+        }
+      }
     }
 
     // 3. Naked POC rays (active extend to right edge; mitigated optionally stop at mitigatedDate)
@@ -1096,6 +1179,29 @@ export function TradingChartTab({ liveSnapshot }: TradingChartTabProps) {
         ctx.textAlign = 'center';
         ctx.fillText(fmtPrice(cp.poc), bx + bw / 2, y + 3.5);
         ctx.restore();
+      }
+    }
+
+    // Right-axis price badge for latest session VWAP (official Angel One ATP when live, crisp sky-600 tag)
+    if (vwapOn && !mh.summaryOnly && rightScaleWidth > 20 && cd.bars.length > 0) {
+      const latestBar = cd.bars[cd.bars.length - 1];
+      const latestVwap = a1Vwap !== null && a1Vwap > 0 ? a1Vwap : vwapMap.get(latestBar.chartTime);
+      if (latestVwap !== undefined && Number.isFinite(latestVwap)) {
+        const y = series.priceToCoordinate(latestVwap);
+        if (y !== null && y >= 8 && y <= plotBottom - 8) {
+          ctx.save();
+          ctx.font = '600 10px "IBM Plex Mono", monospace';
+          const bw = Math.min(rightScaleWidth - 4, 72);
+          const bx = plotRight + 2;
+          ctx.fillStyle = '#0284c7';
+          ctx.beginPath();
+          ctx.roundRect(bx, y - 8, bw, 16, 3);
+          ctx.fill();
+          ctx.fillStyle = '#ffffff';
+          ctx.textAlign = 'center';
+          ctx.fillText(fmtPrice(latestVwap), bx + bw / 2, y + 3.5);
+          ctx.restore();
+        }
       }
     }
 
@@ -1390,8 +1496,11 @@ export function TradingChartTab({ liveSnapshot }: TradingChartTabProps) {
     const handlePriceRange = (range: LogicalRange | null) => {
       if (range && !syncingRangeRef.current && showCvdRef.current) {
         syncingRangeRef.current = true;
-        cvdChart.timeScale().setVisibleLogicalRange(range);
-        syncingRangeRef.current = false;
+        try {
+          cvdChart.timeScale().setVisibleLogicalRange(range);
+        } finally {
+          syncingRangeRef.current = false;
+        }
       }
       scheduleOverlayDraw();
     };
@@ -1399,8 +1508,11 @@ export function TradingChartTab({ liveSnapshot }: TradingChartTabProps) {
     const handleCvdRange = (range: LogicalRange | null) => {
       if (range && !syncingRangeRef.current && showCvdRef.current) {
         syncingRangeRef.current = true;
-        priceChart.timeScale().setVisibleLogicalRange(range);
-        syncingRangeRef.current = false;
+        try {
+          priceChart.timeScale().setVisibleLogicalRange(range);
+        } finally {
+          syncingRangeRef.current = false;
+        }
         scheduleOverlayDraw();
       }
     };
@@ -1427,11 +1539,12 @@ export function TradingChartTab({ liveSnapshot }: TradingChartTabProps) {
     };
 
     const handlePriceCross = (param: MouseEventParams<Time>) => {
+      if (syncingCrossRef.current) return;
       const t = param.time as number | undefined;
       if (t !== undefined) {
         const bar = overlayStateRef.current.cvdData.byChartTime.get(t) ?? null;
-        setHoveredBar(bar);
-        if (!syncingCrossRef.current && showCvdRef.current && bar) {
+        setHoveredBar((prev) => (prev?.chartTime === bar?.chartTime && prev === bar ? prev : bar));
+        if (showCvdRef.current && bar) {
           syncingCrossRef.current = true;
           try {
             syncCrosshairSafe(cvdChart, cvdSeries, bar.cvdClose, bar.chartTime);
@@ -1440,26 +1553,25 @@ export function TradingChartTab({ liveSnapshot }: TradingChartTabProps) {
           }
         }
       } else {
-        setHoveredBar(null);
-        if (!syncingCrossRef.current) {
-          syncingCrossRef.current = true;
-          try {
-            cvdChart.clearCrosshairPosition();
-          } catch {
-            // Ignore transient teardown/empty-series errors
-          } finally {
-            syncingCrossRef.current = false;
-          }
+        setHoveredBar((prev) => (prev === null ? prev : null));
+        syncingCrossRef.current = true;
+        try {
+          cvdChart.clearCrosshairPosition();
+        } catch {
+          // Ignore transient teardown/empty-series errors
+        } finally {
+          syncingCrossRef.current = false;
         }
       }
     };
 
     const handleCvdCross = (param: MouseEventParams<Time>) => {
+      if (syncingCrossRef.current) return;
       const t = param.time as number | undefined;
       if (t !== undefined) {
         const bar = overlayStateRef.current.cvdData.byChartTime.get(t) ?? null;
-        setHoveredBar(bar);
-        if (!syncingCrossRef.current && bar) {
+        setHoveredBar((prev) => (prev?.chartTime === bar?.chartTime && prev === bar ? prev : bar));
+        if (bar) {
           syncingCrossRef.current = true;
           try {
             syncCrosshairSafe(priceChart, priceSeries, bar.close, bar.chartTime);
@@ -1468,16 +1580,14 @@ export function TradingChartTab({ liveSnapshot }: TradingChartTabProps) {
           }
         }
       } else {
-        setHoveredBar(null);
-        if (!syncingCrossRef.current) {
-          syncingCrossRef.current = true;
-          try {
-            priceChart.clearCrosshairPosition();
-          } catch {
-            // Ignore transient teardown/empty-series errors
-          } finally {
-            syncingCrossRef.current = false;
-          }
+        setHoveredBar((prev) => (prev === null ? prev : null));
+        syncingCrossRef.current = true;
+        try {
+          priceChart.clearCrosshairPosition();
+        } catch {
+          // Ignore transient teardown/empty-series errors
+        } finally {
+          syncingCrossRef.current = false;
         }
       }
     };
@@ -1505,11 +1615,17 @@ export function TradingChartTab({ liveSnapshot }: TradingChartTabProps) {
     cvdEl.addEventListener('wheel', onPointerRedraw, { passive: true });
 
     const ro = new ResizeObserver(() => {
-      if (priceEl.clientWidth > 0 && priceEl.clientHeight > 0) {
-        priceChart.applyOptions({ width: priceEl.clientWidth, height: priceEl.clientHeight });
+      const pw = priceEl.clientWidth;
+      const ph = priceEl.clientHeight;
+      if (pw > 0 && ph > 0 && (pw !== lastPriceSizeRef.current.w || ph !== lastPriceSizeRef.current.h)) {
+        lastPriceSizeRef.current = { w: pw, h: ph };
+        priceChart.applyOptions({ width: pw, height: ph });
       }
-      if (cvdEl.clientWidth > 0 && cvdEl.clientHeight > 0) {
-        cvdChart.applyOptions({ width: cvdEl.clientWidth, height: cvdEl.clientHeight });
+      const cw = cvdEl.clientWidth;
+      const ch = cvdEl.clientHeight;
+      if (cw > 0 && ch > 0 && (cw !== lastCvdSizeRef.current.w || ch !== lastCvdSizeRef.current.h)) {
+        lastCvdSizeRef.current = { w: cw, h: ch };
+        cvdChart.applyOptions({ width: cw, height: ch });
       }
       scheduleOverlayDraw();
     });
@@ -1673,10 +1789,20 @@ export function TradingChartTab({ liveSnapshot }: TradingChartTabProps) {
     const priceEl = priceContainerRef.current;
     const cvdEl = cvdContainerRef.current;
     if (priceChartRef.current && priceEl) {
-      priceChartRef.current.applyOptions({ width: priceEl.clientWidth, height: priceEl.clientHeight });
+      const pw = priceEl.clientWidth;
+      const ph = priceEl.clientHeight;
+      if (pw > 0 && ph > 0 && (pw !== lastPriceSizeRef.current.w || ph !== lastPriceSizeRef.current.h)) {
+        lastPriceSizeRef.current = { w: pw, h: ph };
+        priceChartRef.current.applyOptions({ width: pw, height: ph });
+      }
     }
     if (cvdChartRef.current && cvdEl && showCvd) {
-      cvdChartRef.current.applyOptions({ width: cvdEl.clientWidth, height: cvdEl.clientHeight });
+      const cw = cvdEl.clientWidth;
+      const ch = cvdEl.clientHeight;
+      if (cw > 0 && ch > 0 && (cw !== lastCvdSizeRef.current.w || ch !== lastCvdSizeRef.current.h)) {
+        lastCvdSizeRef.current = { w: cw, h: ch };
+        cvdChartRef.current.applyOptions({ width: cw, height: ch });
+      }
     }
     scheduleOverlayDraw();
   }, [
@@ -1688,6 +1814,9 @@ export function TradingChartTab({ liveSnapshot }: TradingChartTabProps) {
     compositeProfile,
     unifiedConfluenceZones,
     showSessionLevels,
+    showVwap,
+    vwapByChartTime,
+    angelLiveVwap,
     showActiveNpocs,
     showMitigatedNpocs,
     showConfluence,
@@ -1779,89 +1908,6 @@ export function TradingChartTab({ liveSnapshot }: TradingChartTabProps) {
       es.close();
     };
   }, [showDeltaVp]);
-
-  // Lazily subscribe to Option Edge levels ONLY when the optional ORB toggle is ON
-  useEffect(() => {
-    if (!showOrb) {
-      setEdgeLevels(null);
-      return;
-    }
-    const es = new EventSource('/api/option-edge/stream');
-    es.onmessage = (evt) => {
-      try {
-        const d = JSON.parse(evt.data) as {
-          action: 'BUY_CE' | 'BUY_PE' | 'NO_TRADE';
-          plan: { futTriggerPrice: number; futSlPrice: number; futTarget1Price: number; futTarget2Price: number } | null;
-          orderFlow?: { orb15Low?: number | null; orb15High?: number | null; orb30Low?: number | null; orb30High?: number | null };
-        };
-        setEdgeLevels({
-          orb15Low: d.orderFlow?.orb15Low ?? null,
-          orb15High: d.orderFlow?.orb15High ?? null,
-          orb30Low: d.orderFlow?.orb30Low ?? null,
-          orb30High: d.orderFlow?.orb30High ?? null,
-          action: d.action,
-          plan: d.plan,
-        });
-      } catch {
-        // ignore keep-alive frames
-      }
-    };
-    return () => {
-      es.close();
-    };
-  }, [showOrb]);
-
-  // Draw/clear native lightweight-charts price lines for ORB-15/30 and active Option Edge trade
-  useEffect(() => {
-    const series = priceSeriesRef.current;
-    if (!series) return;
-    for (const line of edgePriceLinesRef.current) {
-      try {
-        series.removePriceLine(line);
-      } catch {
-        // series may have been recreated
-      }
-    }
-    edgePriceLinesRef.current = [];
-    if (!showOrb || !edgeLevels) return;
-
-    const add = (price: number | null, title: string, color: string, lineStyle: LineStyle, lineWidth: 1 | 2 = 1) => {
-      if (price === null || !Number.isFinite(price) || price <= 0) return;
-      edgePriceLinesRef.current.push(
-        series.createPriceLine({
-          price,
-          color,
-          lineWidth,
-          lineStyle,
-          axisLabelVisible: true,
-          title,
-        }),
-      );
-    };
-
-    add(edgeLevels.orb15High, 'ORB15 H', '#6366f1', LineStyle.Dashed, 1);
-    add(edgeLevels.orb15Low, 'ORB15 L', '#6366f1', LineStyle.Dashed, 1);
-    add(edgeLevels.orb30High, 'ORB30 H', '#a855f7', LineStyle.Dotted, 1);
-    add(edgeLevels.orb30Low, 'ORB30 L', '#a855f7', LineStyle.Dotted, 1);
-
-    if (edgeLevels.plan && (edgeLevels.action === 'BUY_CE' || edgeLevels.action === 'BUY_PE')) {
-      add(edgeLevels.plan.futTriggerPrice, edgeLevels.action === 'BUY_CE' ? 'CE ENTRY' : 'PE ENTRY', '#0284c7', LineStyle.Solid, 2);
-      add(edgeLevels.plan.futSlPrice, 'SL', '#e11d48', LineStyle.Dashed, 2);
-      add(edgeLevels.plan.futTarget1Price, 'T1', '#059669', LineStyle.Dashed, 2);
-      add(edgeLevels.plan.futTarget2Price, 'T2', '#0d9488', LineStyle.Dotted, 2);
-    }
-
-    return () => {
-      for (const line of edgePriceLinesRef.current) {
-        try {
-          series.removePriceLine(line);
-        } catch {
-          // ignore
-        }
-      }
-      edgePriceLinesRef.current = [];
-    };
-  }, [showOrb, edgeLevels]);
 
   const jumpToDays = (days: number) => {
     const priceChart = priceChartRef.current;
@@ -2031,12 +2077,12 @@ export function TradingChartTab({ liveSnapshot }: TradingChartTabProps) {
             { label: 'cVP', active: showCompositeVp, toggle: () => setShowCompositeVp((v) => !v), activeCls: 'bg-indigo-50 border-indigo-300 text-indigo-900' },
             { label: 'HVN/LVN', active: showCompositeNodes, toggle: () => setShowCompositeNodes((v) => !v), activeCls: 'bg-fuchsia-50 border-fuchsia-300 text-fuchsia-900' },
             { label: 'VAH/POC/VAL', active: showSessionLevels, toggle: () => setShowSessionLevels((v) => !v), activeCls: 'bg-slate-100 border-slate-300 text-slate-900' },
+            { label: 'VWAP', active: showVwap, toggle: () => setShowVwap((v) => !v), activeCls: 'bg-sky-50 border-sky-300 text-sky-900' },
             { label: 'nPOCs', active: showActiveNpocs, toggle: () => setShowActiveNpocs((v) => !v), activeCls: 'bg-amber-50 border-amber-300 text-amber-900' },
             { label: 'Mitigated', active: showMitigatedNpocs, toggle: () => setShowMitigatedNpocs((v) => !v), activeCls: 'bg-slate-100 border-slate-300 text-slate-700' },
             { label: 'Conf', active: showConfluence, toggle: () => setShowConfluence((v) => !v), activeCls: 'bg-amber-50 border-amber-200 text-amber-800' },
             { label: 'CVD 1D', active: showCvd, toggle: () => setShowCvd((v) => !v), activeCls: 'bg-teal-50 border-teal-300 text-teal-900' },
             { label: 'Div', active: showDivergences, toggle: () => setShowDivergences((v) => !v), activeCls: 'bg-emerald-50 border-emerald-300 text-emerald-900' },
-            { label: 'ORB', active: showOrb, toggle: () => setShowOrb((v) => !v), activeCls: 'bg-indigo-50 border-indigo-300 text-indigo-900' },
           ].map((btn) => (
             <button
               key={btn.label}
@@ -2114,6 +2160,23 @@ export function TradingChartTab({ liveSnapshot }: TradingChartTabProps) {
                   <span className="text-red-700 font-medium">VAH {fmtPrice(activeSession.summary.vah)}</span>
                   <span className="text-amber-700 font-semibold">POC {fmtPrice(activeSession.summary.poc)}</span>
                   <span className="text-emerald-700 font-medium">VAL {fmtPrice(activeSession.summary.val)}</span>
+                  {showVwap && activeBar && (() => {
+                    const isLatestTip =
+                      cvdData.bars.length > 0 &&
+                      activeBar.chartTime === cvdData.bars[cvdData.bars.length - 1].chartTime;
+                    const useA1 = isLatestTip && angelLiveVwap !== null && angelLiveVwap > 0;
+                    const vw = useA1 ? angelLiveVwap : vwapByChartTime.get(activeBar.chartTime);
+                    if (vw === undefined || !Number.isFinite(vw)) return null;
+                    const diffPct = vw > 0 ? ((activeBar.close - vw) / vw) * 100 : 0;
+                    return (
+                      <span className="text-sky-700 font-semibold">
+                        VWAP{useA1 ? ' (A1)' : ''} {fmtPrice(vw)}{' '}
+                        <span className={diffPct >= 0 ? 'text-emerald-700 font-normal' : 'text-rose-700 font-normal'}>
+                          ({diffPct >= 0 ? '+' : ''}{diffPct.toFixed(2)}%)
+                        </span>
+                      </span>
+                    );
+                  })()}
                   <span className="text-slate-500">
                     {activeSession.bars.length}×1m · {fmtVol(activeSession.summary.totalVolume)} lots
                   </span>

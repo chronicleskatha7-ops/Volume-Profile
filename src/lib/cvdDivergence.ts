@@ -371,7 +371,7 @@ function detectSessionSlopeMarks(
     if (bEnd.bucketStartMin < 9 * 60 + 40 || bEnd.bucketStartMin > 14 * 60 + 50) continue;
 
     let winVol = 0;
-    for (let k = start; k <= i; k++) winVol += sessBars[k].volumeLots;
+    for (let k = start; k <= i; k++) winVol += sessBars[k].volumeDisplay;
     if (winVol <= 0 || bStart.close <= 0) continue;
 
     const cReg = linRegTwoPass(sessBars, start, win, (x) => x.cvdClose);

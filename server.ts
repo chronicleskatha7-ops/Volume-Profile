@@ -8,9 +8,8 @@ import { scripMaster } from './server/scripMaster.ts';
 import { angelClient } from './server/angelClient.ts';
 import { liveEngine, type LiveEngineSnapshot } from './server/liveEngine.ts';
 import { tickDeltaEngine, type TickDeltaTimeframe } from './server/tickDeltaEngine.ts';
-import { optionEdgeEngine, type OptionEdgeSnapshot } from './server/optionEdgeEngine.ts';
-import { edgeRecorder } from './server/edgeRecorder.ts';
-import { autoPaperEngine, type AutoPaperSnapshot } from './server/autoPaperEngine.ts';
+import { orbScannerEngine, type OrbScannerSnapshot } from './server/orbScannerEngine.ts';
+import { telegramAlertService } from './server/telegramAlertService.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -23,9 +22,8 @@ app.use('/api', (req, res, next) => {
   if (
     req.path === '/live/stream' ||
     req.path === '/tick-delta/stream' ||
-    req.path === '/option-edge/stream' ||
-    req.path === '/auto-paper/stream' ||
-    req.path === '/auto-paper/export'
+    req.path === '/orb-scanner/stream' ||
+    req.path === '/orb-scanner/export'
   ) {
     next();
     return;
@@ -261,22 +259,12 @@ app.get('/api/tick-delta/stream', (req, res) => {
   });
 });
 
-// NIFTY Option Edge correlated decision screen endpoints
-app.get('/api/option-edge/state', (_req, res) => {
-  res.json(optionEdgeEngine.getSnapshot());
+// F&O ORB Retest Scanner & ATM Option Paper Trading endpoints
+app.get('/api/orb-scanner/state', (_req, res) => {
+  res.json(orbScannerEngine.getSnapshot());
 });
 
-app.post('/api/option-edge/refresh', async (_req, res) => {
-  try {
-    res.json(await optionEdgeEngine.refresh(true));
-  } catch (err) {
-    res.status(500).json({
-      error: err instanceof Error ? err.message : 'Unable to refresh Option Edge snapshot.',
-    });
-  }
-});
-
-app.get('/api/option-edge/stream', (req, res) => {
+app.get('/api/orb-scanner/stream', (req, res) => {
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
   res.setHeader('Connection', 'keep-alive');
@@ -284,15 +272,15 @@ app.get('/api/option-edge/stream', (req, res) => {
   res.setHeader('Content-Encoding', 'identity');
   res.flushHeaders?.();
 
-  const send = (snapshot: OptionEdgeSnapshot) => {
+  const send = (snapshot: OrbScannerSnapshot) => {
     res.write(`data: ${JSON.stringify(snapshot)}\n\n`);
   };
 
-  send(optionEdgeEngine.getSnapshot());
-  const onUpdate = (snapshot: OptionEdgeSnapshot) => {
+  send(orbScannerEngine.getSnapshot());
+  const onUpdate = (snapshot: OrbScannerSnapshot) => {
     send(snapshot);
   };
-  optionEdgeEngine.on('update', onUpdate);
+  orbScannerEngine.on('update', onUpdate);
 
   const heartbeat = setInterval(() => {
     res.write(`: ping\n\n`);
@@ -300,94 +288,95 @@ app.get('/api/option-edge/stream', (req, res) => {
 
   req.on('close', () => {
     clearInterval(heartbeat);
-    optionEdgeEngine.off('update', onUpdate);
+    orbScannerEngine.off('update', onUpdate);
   });
 });
 
-app.get('/api/option-edge/history', (_req, res) => {
-  const snap = optionEdgeEngine.getSnapshot();
-  res.json(edgeRecorder.getHistorySummary(snap.istDay, snap.marketPhase));
-});
-
-app.get('/api/option-edge/history/:date', (req, res) => {
-  const date = String(req.params.date || '').trim();
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
-    res.status(400).json({ error: 'Invalid date format (expected YYYY-MM-DD).' });
-    return;
-  }
-  const snapshots = edgeRecorder.getDaySnapshots(date);
-  res.json({ date, count: snapshots.length, snapshots });
-});
-
-// Automated NIFTY paper trading & analytics endpoints
-app.get('/api/auto-paper/state', (_req, res) => {
-  res.json(autoPaperEngine.getSnapshot());
-});
-
-app.get('/api/auto-paper/stream', (req, res) => {
-  res.setHeader('Content-Type', 'text/event-stream');
-  res.setHeader('Cache-Control', 'no-cache, no-transform');
-  res.setHeader('Connection', 'keep-alive');
-  res.setHeader('X-Accel-Buffering', 'no');
-  res.setHeader('Content-Encoding', 'identity');
-  res.flushHeaders?.();
-
-  const send = (snapshot: AutoPaperSnapshot) => {
-    res.write(`data: ${JSON.stringify(snapshot)}\n\n`);
-  };
-
-  send(autoPaperEngine.getSnapshot());
-  const onUpdate = (snapshot: AutoPaperSnapshot) => {
-    send(snapshot);
-  };
-  autoPaperEngine.on('update', onUpdate);
-
-  const heartbeat = setInterval(() => {
-    res.write(`: ping\n\n`);
-  }, 20_000);
-
-  req.on('close', () => {
-    clearInterval(heartbeat);
-    autoPaperEngine.off('update', onUpdate);
-  });
-});
-
-app.post('/api/auto-paper/config', (req, res) => {
+app.post('/api/orb-scanner/config', (req, res) => {
   try {
     const body = req.body && typeof req.body === 'object' ? req.body : {};
-    res.json(autoPaperEngine.updateConfig(body));
+    res.json(orbScannerEngine.updateConfig(body));
   } catch (err) {
     res.status(400).json({
-      error: err instanceof Error ? err.message : 'Unable to update paper trading configuration.',
+      error: err instanceof Error ? err.message : 'Unable to update ORB scanner configuration.',
     });
   }
 });
 
-app.post('/api/auto-paper/square-off', (_req, res) => {
+app.post('/api/orb-scanner/refresh-universe', async (_req, res) => {
   try {
-    res.json(autoPaperEngine.manualSquareOff());
+    res.json(await orbScannerEngine.refreshUniverse());
+  } catch (err) {
+    res.status(502).json({
+      error: err instanceof Error ? err.message : 'Unable to refresh live F&O universe from Angel One.',
+    });
+  }
+});
+
+app.post('/api/orb-scanner/backfill', (_req, res) => {
+  void orbScannerEngine.backfillTodayBars();
+  res.json(orbScannerEngine.getSnapshot());
+});
+
+app.post('/api/orb-scanner/square-off', (req, res) => {
+  try {
+    const positionId =
+      req.body && typeof req.body === 'object' && typeof (req.body as { positionId?: unknown }).positionId === 'string'
+        ? (req.body as { positionId: string }).positionId.trim() || undefined
+        : undefined;
+    res.json(orbScannerEngine.manualSquareOff(positionId));
   } catch (err) {
     res.status(500).json({
-      error: err instanceof Error ? err.message : 'Unable to square off open paper position.',
+      error: err instanceof Error ? err.message : 'Unable to square off ORB paper position.',
     });
   }
 });
 
-app.post('/api/auto-paper/reset', (_req, res) => {
+app.post('/api/orb-scanner/reset', (_req, res) => {
   try {
-    res.json(autoPaperEngine.resetAccount());
+    res.json(orbScannerEngine.resetAccount());
   } catch (err) {
     res.status(500).json({
-      error: err instanceof Error ? err.message : 'Unable to reset paper trading account.',
+      error: err instanceof Error ? err.message : 'Unable to reset ORB scanner paper account.',
     });
   }
 });
 
-app.get('/api/auto-paper/export', (_req, res) => {
-  const csv = autoPaperEngine.toCsv();
+app.get('/api/orb-scanner/export', (_req, res) => {
+  const csv = orbScannerEngine.toCsv();
   res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-  res.setHeader('Content-Disposition', 'attachment; filename="profilecheck-auto-paper-trades.csv"');
+  res.setHeader('Content-Disposition', 'attachment; filename="profilecheck-fo-orb-paper-trades.csv"');
   res.end(csv);
+});
+
+// NIFTY SLOPE & PIVOT divergence Telegram alerts (server-only env secrets)
+app.get('/api/telegram/status', (_req, res) => {
+  res.json(telegramAlertService.getStatus());
+});
+
+app.post('/api/telegram/config', (req, res) => {
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const status = telegramAlertService.updateConfig(body);
+    res.json(status);
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'Unable to update Telegram alert settings.',
+    });
+  }
+});
+
+app.post('/api/telegram/test', async (_req, res) => {
+  try {
+    const result = await telegramAlertService.sendTestAlert();
+    res.status(result.ok ? 200 : 400).json(result);
+  } catch (err) {
+    res.status(500).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'Unable to send Telegram test alert.',
+      status: telegramAlertService.getStatus(),
+    });
+  }
 });
 
 async function startServer() {
@@ -431,10 +420,6 @@ async function startServer() {
   }
 
   let warmTimer: NodeJS.Timeout | null = null;
-  const onEdgeUpdate = (snapshot: OptionEdgeSnapshot) => {
-    edgeRecorder.observe(snapshot);
-    autoPaperEngine.observe(snapshot);
-  };
 
   const server = app.listen(port, '0.0.0.0', () => {
     console.log(`[ProfileCheck] NIFTY chart server listening on http://localhost:${port}`);
@@ -442,19 +427,17 @@ async function startServer() {
       scripMaster.ensureLoaded(false).catch((err) => {
         console.warn('[scripMaster] initial warm failed:', err instanceof Error ? err.message : err);
       });
-      edgeRecorder.start();
-      autoPaperEngine.start();
-      optionEdgeEngine.on('update', onEdgeUpdate);
       liveEngine.start();
+      telegramAlertService.start();
       tickDeltaEngine.start();
-      optionEdgeEngine.start();
+      orbScannerEngine.start();
     }, 100);
   });
 
   const shutdown = () => {
     if (warmTimer) clearTimeout(warmTimer);
-    optionEdgeEngine.off('update', onEdgeUpdate);
-    optionEdgeEngine.stop();
+    telegramAlertService.stop();
+    orbScannerEngine.stop();
     tickDeltaEngine.stop();
     liveEngine.stop();
     server.close(() => {
